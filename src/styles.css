@@ -2095,6 +2095,17 @@ body.rsizing * {
   letter-spacing: 0;
   text-transform: none;
 }
+.pnwrap {
+  position: relative;
+}
+.menu.pnmenu {
+  top: 26px;
+  left: 0;
+  min-width: 220px;
+}
+.pnnote {
+  color: var(--text-faint);
+}
 .menu.tlmenu {
   top: 26px;
   left: 0;

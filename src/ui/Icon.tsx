@@ -32,6 +32,12 @@ const ICONS = {
   play: fill("M4 2.5v11l9-5.5z"),
   stop: fill("M3.5 3.5h9v9h-9z"),
   loop: stroke(<path d="M4 5.5h7.5a2 2 0 0 1 2 2v.5M12 10.5H4.5a2 2 0 0 1-2-2V8M9.5 3.5l2 2-2 2M6.5 12.5l-2-2 2-2" />),
+  panels: stroke(
+    <>
+      <rect x="2" y="2.5" width="12" height="11" rx="1" />
+      <path d="M6 2.5v11M6 9h8" />
+    </>,
+  ),
   mixer: stroke(
     <>
       <path d="M4 2.5v11M8 2.5v11M12 2.5v11" />

@@ -14,6 +14,7 @@ import { Bpm, Lcd, TimelineMenu } from "./TimeControls";
 import { UpdateIndicator } from "./UpdateIndicator";
 import { Icon } from "@/ui/Icon";
 import { ToolButton } from "@/ui/Button";
+import { PanelsMenu } from "./PanelsMenu";
 
 function windowAction(action: "minimize" | "toggleMaximize") {
   if (!isTauri()) return;
@@ -50,7 +51,6 @@ function Transport() {
     s.session?.canRedo ? stepText(s.session.future[0]) : undefined,
   );
   const historyOpen = useSession((s) => s.historyOpen);
-  const mixerOpen = useSession((s) => s.mixerOpen);
   const store = useSession.getState;
   return (
     <div className="transport">
@@ -96,17 +96,7 @@ function Transport() {
       )}
       <TimelineMenu />
       <Master />
-      <div className="tg">
-        <ToolButton
-          className="hb"
-          on={mixerOpen}
-          aria-label="Mixer"
-          data-tip="Mixer (F9)"
-          disabled={!session}
-          onClick={() => store().toggleMixer()}
-          icon="mixer"
-        />
-      </div>
+      <PanelsMenu />
       <div className="tg histwrap">
         <ToolButton
           className="hb"
