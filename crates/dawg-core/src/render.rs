@@ -633,12 +633,12 @@ impl Graph {
             }
         }
         let mut done = 0u64;
-        for i in 0..n {
+        for slot in self.order.iter_mut().take(n) {
             let pick = (0..n)
                 .find(|&k| done & (1 << k) == 0 && indeg[k] == 0)
                 .or_else(|| (0..n).find(|&k| done & (1 << k) == 0))
                 .unwrap_or(0);
-            self.order[i] = pick as u8;
+            *slot = pick as u8;
             done |= 1 << pick;
             let mut m = adj[pick];
             while m != 0 {
