@@ -12,6 +12,7 @@ pub mod command;
 pub mod device;
 pub mod eq;
 pub mod file;
+pub mod fx;
 pub mod history;
 mod model;
 pub mod mp3;
@@ -28,7 +29,9 @@ pub mod wav;
 pub use command::{Command, CommandError};
 pub use device::{Device, DeviceEntry, DeviceKind, DeviceParams};
 pub use eq::{BandKind, Eq, EqBand};
-pub use model::{Clip, EnvPoint, FadeCurve, Project, Send, Source, Track, ENV_MAX, MASTER};
+pub use model::{
+    Clip, EnvPoint, FadeCurve, Project, Send, Source, Track, ENV_MAX, MASTER, MAX_TAIL_SECONDS,
+};
 pub use render::{render, Renderer, OUT_CHANNELS};
 pub use session::Session;
 

@@ -7,8 +7,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::command::gain_to_db;
-use crate::device::{Device, DeviceKind, DeviceParams};
+use crate::device::{Device, DeviceParams};
 use crate::eq::{BandKind, EqBand};
+use crate::fx::Unit;
 use crate::model::{Clip, FadeCurve, Project, Send, Track, MASTER};
 
 /// A history step as the History panel shows it.
@@ -573,8 +574,8 @@ fn chain_diff(b: &[Device], a: &[Device], push: &mut Push) {
     for (i, d) in a.iter().enumerate() {
         let Some(j) = b.iter().position(|x| x.id == d.id) else {
             let what = match d.params() {
-                DeviceParams::Eq { bands } if !bands.is_empty() => {
-                    bands.iter().map(fmt_band).collect::<Vec<_>>().join(", ")
+                DeviceParams::Eq(e) if !e.bands.is_empty() => {
+                    e.bands.iter().map(fmt_band).collect::<Vec<_>>().join(", ")
                 }
                 _ => "Added".into(),
             };
@@ -612,32 +613,7 @@ fn chain_diff(b: &[Device], a: &[Device], push: &mut Push) {
             );
         }
         match (x.params(), d.params()) {
-            (DeviceParams::Eq { bands: bb }, DeviceParams::Eq { bands: ab }) => {
-                eq_diff(dev, bb, ab, push)
-            }
-            (DeviceParams::Compressor(p), DeviceParams::Compressor(q)) => {
-                let mut f = |name: &'static str, x: f32, y: f32, fmt: &dyn Fn(f32) -> String| {
-                    if x != y {
-                        push(
-                            "dynamics",
-                            &[dev, name],
-                            name,
-                            format!("{name} {}", arrow(fmt(x), fmt(y))),
-                            true,
-                        );
-                    }
-                };
-                let ms = |v: f32| format!("{} ms", trim(v));
-                f("Threshold", p.threshold_db, q.threshold_db, &|v| fmt_db(v));
-                f("Ratio", p.ratio, q.ratio, &|v| format!("{}:1", trim(v)));
-                f("Attack", p.attack_ms, q.attack_ms, &ms);
-                f("Release", p.release_ms, q.release_ms, &ms);
-                f("Knee", p.knee_db, q.knee_db, &|v| format!("{} dB", trim(v)));
-                f("Makeup", p.makeup_db, q.makeup_db, &|v| fmt_db(v));
-                f("Mix", p.mix, q.mix, &|v| {
-                    format!("{}%", (v * 100.0).round())
-                });
-            }
+            (DeviceParams::Eq(b), DeviceParams::Eq(a)) => eq_diff(dev, &b.bands, &a.bands, push),
             (DeviceParams::Utility(p), DeviceParams::Utility(q)) => {
                 if p.gain_db != q.gain_db {
                     push(
@@ -674,17 +650,44 @@ fn chain_diff(b: &[Device], a: &[Device], push: &mut Push) {
                 t("Flip right", p.flip_r, q.flip_r);
                 t("DC filter", p.dc, q.dc);
             }
-            _ => {}
+            // Every other kind: a line per setting that changed, from the
+            // kind's own table of fields.
+            (was, now) => {
+                let icon = d.kind().icon();
+                was.changes(now, &mut |f, x, y| {
+                    let text = match f.unit {
+                        Unit::Flag => arrow(on_off(x != 0.0), on_off(y != 0.0)),
+                        _ => format!(
+                            "{} {}",
+                            f.name,
+                            arrow(fmt_unit(f.unit, x), fmt_unit(f.unit, y))
+                        ),
+                    };
+                    push(icon, &[dev, f.name], f.name, text, f.unit != Unit::Flag);
+                });
+            }
         }
     }
 }
 
 /// The history icon for a device's changes.
 fn device_icon(d: &Device) -> &'static str {
-    match d.kind() {
-        DeviceKind::Eq => "eq",
-        DeviceKind::Compressor => "dynamics",
-        DeviceKind::Utility => "edit",
+    d.kind().icon()
+}
+
+/// A setting's value as the history shows it.
+fn fmt_unit(unit: Unit, v: f32) -> String {
+    match unit {
+        Unit::Db => fmt_db(v),
+        Unit::DbSpan => format!("{} dB", trim(v)),
+        Unit::Ms => format!("{} ms", trim(v)),
+        Unit::Seconds => format!("{} s", trim(v)),
+        Unit::Hz if v >= 1000.0 => format!("{} kHz", trim(v / 1000.0)),
+        Unit::Hz => format!("{} Hz", v.round()),
+        Unit::Percent => format!("{}%", (v * 100.0).round()),
+        Unit::Ratio => format!("{}:1", trim(v)),
+        Unit::Number => format!("{}", (v * 1000.0).round() / 1000.0),
+        Unit::Flag => on_off(v != 0.0),
     }
 }
 

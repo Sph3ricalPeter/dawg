@@ -5,7 +5,7 @@
 
 use std::sync::Arc;
 
-use dawg_core::device::{CompParams, UtilityParams};
+use dawg_core::device::{CompParams, DelayParams, LimiterParams, ReverbParams, UtilityParams};
 use dawg_core::{
     BandKind, Clip, Device, DeviceParams, EnvPoint, EqBand, Project, Send, Source, Track, MASTER,
 };
@@ -253,6 +253,11 @@ pub fn scenes() -> Vec<Scene> {
             project: Arc::new(routed()),
             frames: 4800,
         },
+        Scene {
+            name: "limiter_reverb_delay",
+            project: Arc::new(effects()),
+            frames: 9600,
+        },
     ]
 }
 
@@ -351,5 +356,94 @@ pub fn routed() -> Project {
     );
     p.master_chain = vec![comp(13, -12.0, 2.0, 5.0)];
     p.next_id = 14;
+    p
+}
+
+/// The limiter, reverb and delay at work: a silent "ghost" kick (no sends)
+/// keys a ducking limiter on a pad that also sends to a return with a
+/// delay into a reverb; a limiter with lookahead holds the master.
+pub fn effects() -> Project {
+    let kick: Vec<f32> = (0..9600)
+        .map(|i| match (i % 2400 < 400, (i / 60) % 2 == 0) {
+            (true, true) => 0.9,
+            (true, false) => -0.9,
+            _ => 0.0,
+        })
+        .collect();
+    let mut ducker = Device::new(
+        20,
+        DeviceParams::Limiter(LimiterParams {
+            threshold_db: -24.0,
+            attack_ms: 1.0,
+            release_ms: 30.0,
+            depth_db: 18.0,
+            ..LimiterParams::default()
+        }),
+        RATE,
+    );
+    ducker.sidechain = Some(1);
+    let delay = Device::new(
+        21,
+        DeviceParams::Delay(DelayParams {
+            sync: false,
+            time_ms: 25.0,
+            feedback: 0.5,
+            mix: 1.0,
+            ping_pong: true,
+            ..DelayParams::default()
+        }),
+        RATE,
+    );
+    let reverb = Device::new(
+        22,
+        DeviceParams::Reverb(ReverbParams {
+            mix: 0.6,
+            size: 0.2,
+            decay_s: 0.4,
+            predelay_ms: 5.0,
+            ..ReverbParams::default()
+        }),
+        RATE,
+    );
+    let master = Device::new(
+        23,
+        DeviceParams::Limiter(LimiterParams {
+            gain_db: 9.0,
+            ceiling_db: -3.0,
+            lookahead_ms: 1.5,
+            release_ms: 40.0,
+            ..LimiterParams::default()
+        }),
+        RATE,
+    );
+    let mut p = Project::with_tracks(
+        RATE,
+        vec![
+            Track {
+                id: 1,
+                clips: vec![Clip::new(mono(kick), 0)],
+                sends: Vec::new(),
+                ..Track::default()
+            },
+            Track {
+                id: 2,
+                clips: vec![Clip::new(
+                    stereo(&triangle(4800, 97, 0.5), &noise(4800, 5, 0.4)),
+                    0,
+                )],
+                chain: vec![ducker],
+                sends: vec![Send::master(), Send { to: 3, gain: 0.7 }],
+                ..Track::default()
+            },
+            Track {
+                id: 3,
+                lane: false,
+                chain: vec![delay, reverb],
+                ..Track::default()
+            },
+        ],
+    );
+    p.master_chain = vec![master];
+    p.next_id = 24;
     p
 }

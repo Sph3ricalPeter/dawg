@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
-use crate::device::{CompParams, Device, DeviceParams, UtilityParams, MAX_DEVICES};
-use crate::eq::{Biquad, MAX_SECTIONS};
+use crate::device::{Device, MAX_DEVICES};
+use crate::fx::{Io, Ramp};
 use crate::model::{Clip, Project, Track, MASTER};
 
 /// The mixer always renders interleaved stereo.
@@ -52,66 +52,6 @@ const NONE: u64 = u64::MAX;
 /// No device state.
 const NO_STATE: u16 = u16::MAX;
 
-/// A value that follows its target in a straight line over a set number of
-/// frames, then sits on it exactly.
-#[derive(Clone, Copy, Debug)]
-struct Ramp {
-    cur: f32,
-    target: f32,
-    step: f32,
-    left: u32,
-}
-
-impl Ramp {
-    const fn at(v: f32) -> Self {
-        Self {
-            cur: v,
-            target: v,
-            step: 0.0,
-            left: 0,
-        }
-    }
-
-    /// Heads for `target` over `frames` from where it is now.
-    #[inline]
-    fn set(&mut self, target: f32, frames: u32) {
-        if target == self.target {
-            return;
-        }
-        self.target = target;
-        if frames == 0 {
-            self.jump(target);
-            return;
-        }
-        self.step = (target - self.cur) / frames as f32;
-        self.left = frames;
-    }
-
-    #[inline]
-    fn jump(&mut self, v: f32) {
-        *self = Self::at(v);
-    }
-
-    #[inline]
-    fn moving(&self) -> bool {
-        self.left > 0
-    }
-
-    /// The value for the next frame.
-    #[inline]
-    fn next(&mut self) -> f32 {
-        if self.left > 0 {
-            self.left -= 1;
-            self.cur = if self.left == 0 {
-                self.target
-            } else {
-                self.cur + self.step
-            };
-        }
-        self.cur
-    }
-}
-
 /// One clip's smoothed gain.
 #[derive(Clone, Copy)]
 struct ClipRamp {
@@ -121,275 +61,18 @@ struct ClipRamp {
     gain: Ramp,
 }
 
-type Sections = [Option<Biquad>; MAX_SECTIONS];
-type Filter = [[[f64; 2]; 2]; MAX_SECTIONS];
-
-/// An EQ device's filters as heard and their state, and while it
-/// crossfades after a change, the old ones.
-struct EqState {
-    eq: Box<Sections>,
-    eq_len: usize,
-    z: Box<Filter>,
-    from: Box<Sections>,
-    from_len: usize,
-    zf: Box<Filter>,
-    fade_left: u32,
-}
-
-impl EqState {
-    fn new() -> Self {
-        Self {
-            eq: Box::new([None; MAX_SECTIONS]),
-            eq_len: 0,
-            z: Box::new([[[0.0; 2]; 2]; MAX_SECTIONS]),
-            from: Box::new([None; MAX_SECTIONS]),
-            from_len: 0,
-            zf: Box::new([[[0.0; 2]; 2]; MAX_SECTIONS]),
-            fade_left: 0,
-        }
-    }
-
-    /// From silence, on `sections`.
-    fn reset(&mut self, sections: &[Option<Biquad>]) {
-        self.set_eq(sections);
-        *self.z = [[[0.0; 2]; 2]; MAX_SECTIONS];
-        self.fade_left = 0;
-    }
-
-    fn set_eq(&mut self, sections: &[Option<Biquad>]) {
-        let n = sections.len().min(MAX_SECTIONS);
-        self.eq[..n].copy_from_slice(&sections[..n]);
-        self.eq_len = n;
-    }
-
-    fn same_eq(&self, sections: &[Option<Biquad>]) -> bool {
-        self.eq[..self.eq_len] == *sections
-    }
-
-    /// Hears `sections` from now on, crossfading from the current ones.
-    fn fade_eq(&mut self, sections: &[Option<Biquad>], frames: u32) {
-        self.from_len = self.eq_len;
-        self.from[..self.eq_len].copy_from_slice(&self.eq[..self.eq_len]);
-        *self.zf = *self.z;
-        // A section new to its slot starts from silence; one that changed
-        // carries on from the old one's state.
-        for (slot, sec) in sections.iter().enumerate() {
-            if sec.is_some() && (slot >= self.eq_len || self.eq[slot].is_none()) {
-                self.z[slot] = [[0.0; 2]; 2];
-            }
-        }
-        self.set_eq(sections);
-        self.fade_left = frames;
-    }
-
-    /// Runs `buf` through the EQ, `alt` as scratch.
-    fn process(
-        &mut self,
-        sections: &[Option<Biquad>],
-        fade: u32,
-        buf: &mut [f32],
-        alt: &mut [f32],
-    ) {
-        let sections = &sections[..sections.len().min(MAX_SECTIONS)];
-        if self.fade_left == 0 && !self.same_eq(sections) {
-            // A change mid-crossfade waits for it to finish.
-            self.fade_eq(sections, fade);
-        }
-        if self.fade_left > 0 {
-            let alt = &mut alt[..buf.len()];
-            alt.copy_from_slice(buf);
-            run_eq(&self.from[..self.from_len], &mut self.zf, alt);
-            run_eq(&self.eq[..self.eq_len], &mut self.z, buf);
-            let whole = fade as f32;
-            let fs = buf.as_chunks_mut::<OUT_CHANNELS>().0;
-            for (f, o) in fs.iter_mut().zip(alt.as_chunks::<OUT_CHANNELS>().0) {
-                if self.fade_left == 0 {
-                    break;
-                }
-                self.fade_left -= 1;
-                let w = 1.0 - self.fade_left as f32 / whole;
-                f[0] = o[0] + (f[0] - o[0]) * w;
-                f[1] = o[1] + (f[1] - o[1]) * w;
-            }
-        } else {
-            run_eq(&self.eq[..self.eq_len], &mut self.z, buf);
-        }
-    }
-}
-
-/// A compressor's running state: its gain reduction and smoothed settings.
-struct CompState {
-    /// Gain reduction in dB, 0 or below.
-    gr: f32,
-    thr: Ramp,
-    ratio: Ramp,
-    knee: Ramp,
-    makeup: Ramp,
-    mix: Ramp,
-}
-
-impl CompState {
-    fn new() -> Self {
-        Self {
-            gr: 0.0,
-            thr: Ramp::at(0.0),
-            ratio: Ramp::at(1.0),
-            knee: Ramp::at(0.0),
-            makeup: Ramp::at(0.0),
-            mix: Ramp::at(1.0),
-        }
-    }
-
-    fn reset(&mut self, c: &CompParams) {
-        self.gr = 0.0;
-        self.thr.jump(c.threshold_db);
-        self.ratio.jump(c.ratio);
-        self.knee.jump(c.knee_db);
-        self.makeup.jump(c.makeup_db);
-        self.mix.jump(c.mix);
-    }
-
-    /// Compresses `buf`, keyed by `key` (the sidechain) or by itself.
-    /// Returns the most gain reduction, in dB (0 or below).
-    fn process(
-        &mut self,
-        c: &CompParams,
-        rate: f64,
-        ramp: u32,
-        buf: &mut [f32],
-        key: Option<&[f32]>,
-    ) -> f32 {
-        self.thr.set(c.threshold_db, ramp);
-        self.ratio.set(c.ratio, ramp);
-        self.knee.set(c.knee_db, ramp);
-        self.makeup.set(c.makeup_db, ramp);
-        self.mix.set(c.mix, ramp);
-        let coef = |ms: f32| (-1.0 / (ms as f64 * 0.001 * rate).max(1.0)).exp() as f32;
-        let (att, rel) = (coef(c.attack_ms), coef(c.release_ms));
-        let mut most = 0.0f32;
-        let frames = buf.as_chunks_mut::<OUT_CHANNELS>().0;
-        for (i, f) in frames.iter_mut().enumerate() {
-            let (kl, kr) = match key {
-                Some(k) => (k[i * 2], k[i * 2 + 1]),
-                None => (f[0], f[1]),
-            };
-            let x = kl.abs().max(kr.abs());
-            let xdb = if x > 1e-9 { 20.0 * x.log10() } else { -180.0 };
-            let (t, r, w) = (self.thr.next(), self.ratio.next(), self.knee.next());
-            let over = xdb - t;
-            let target = if 2.0 * over <= -w {
-                0.0
-            } else if w > 0.0 && 2.0 * over < w {
-                let k = over + w / 2.0;
-                (1.0 / r - 1.0) * k * k / (2.0 * w)
-            } else {
-                (1.0 / r - 1.0) * over
-            };
-            let a = if target < self.gr { att } else { rel };
-            self.gr = target + (self.gr - target) * a;
-            if self.gr > -1e-6 {
-                self.gr = self.gr.min(0.0);
-            }
-            most = most.min(self.gr);
-            let g = db_gain(self.gr + self.makeup.next());
-            let mix = self.mix.next();
-            let k = 1.0 - mix + mix * g;
-            f[0] *= k;
-            f[1] *= k;
-        }
-        most
-    }
-}
-
-/// Linear gain of `db`, cheaply.
-#[inline]
-fn db_gain(db: f32) -> f32 {
-    (db * (std::f32::consts::LN_10 / 20.0)).exp()
-}
-
-/// Utility's smoothed gains and its DC filter's memory.
-struct UtilState {
-    /// Left and right gain, phase flips included.
-    gain: [Ramp; 2],
-    /// Side level: 0 mono, 1 as is, 2 twice as wide.
-    width: Ramp,
-    /// How much of the DC-filtered signal is heard.
-    dc: Ramp,
-    /// Last input and output per side, for the DC filter.
-    dz: [[f64; 2]; 2],
-}
-
-impl UtilState {
-    fn new() -> Self {
-        Self {
-            gain: [Ramp::at(1.0); 2],
-            width: Ramp::at(1.0),
-            dc: Ramp::at(0.0),
-            dz: [[0.0; 2]; 2],
-        }
-    }
-
-    fn targets(u: &UtilityParams) -> ([f32; 2], f32, f32) {
-        let g = crate::command::db_to_gain(u.gain_db);
-        let sign = |flip: bool| if flip { -g } else { g };
-        (
-            [sign(u.flip_l), sign(u.flip_r)],
-            if u.mono { 0.0 } else { u.width },
-            if u.dc { 1.0 } else { 0.0 },
-        )
-    }
-
-    fn reset(&mut self, u: &UtilityParams) {
-        let (g, w, dc) = Self::targets(u);
-        self.gain = [Ramp::at(g[0]), Ramp::at(g[1])];
-        self.width.jump(w);
-        self.dc.jump(dc);
-        self.dz = [[0.0; 2]; 2];
-    }
-
-    fn process(&mut self, u: &UtilityParams, rate: f64, ramp: u32, buf: &mut [f32]) {
-        let (g, w, dc) = Self::targets(u);
-        self.gain[0].set(g[0], ramp);
-        self.gain[1].set(g[1], ramp);
-        self.width.set(w, ramp);
-        self.dc.set(dc, ramp);
-        let r = 1.0 - 2.0 * std::f64::consts::PI * 5.0 / rate;
-        let filter = self.dc.cur > 0.0 || self.dc.moving();
-        for f in buf.as_chunks_mut::<OUT_CHANNELS>().0 {
-            let width = self.width.next();
-            let (mut l, mut rr) = (f[0], f[1]);
-            if width != 1.0 {
-                let m = 0.5 * (l + rr);
-                let s = 0.5 * (l - rr) * width;
-                l = m + s;
-                rr = m - s;
-            }
-            if filter {
-                let d = self.dc.next();
-                for (c, x) in [&mut l, &mut rr].into_iter().enumerate() {
-                    let z = &mut self.dz[c];
-                    let y = *x as f64 - z[0] + r * z[1];
-                    z[0] = *x as f64;
-                    z[1] = y;
-                    *x += (y as f32 - *x) * d;
-                }
-            }
-            f[0] = l * self.gain[0].next();
-            f[1] = rr * self.gain[1].next();
-        }
-    }
-}
-
-/// What one device remembers between blocks.
+/// What the renderer keeps per device in a chain: how much of it is heard
+/// and its meter. The device's own state (filter memory, a tail) is its
+/// running effect, which the device carries.
 struct DevState {
     /// The device it belongs to, or [`NONE`] when free.
     device: u64,
+    /// Which running effect it last drove ([`Device::fx_key`]): another
+    /// one under the same id starts from silence.
+    fx: usize,
     /// How much of the device is heard (0 bypassed, 1 on): bypassing,
     /// adding and removing a device fade it.
     wet: Ramp,
-    eq: EqState,
-    comp: CompState,
-    util: UtilState,
     /// Most gain reduction since the last report, in dB (0 or below).
     gr: f32,
 }
@@ -398,10 +81,8 @@ impl DevState {
     fn new() -> Self {
         Self {
             device: NONE,
+            fx: 0,
             wet: Ramp::at(0.0),
-            eq: EqState::new(),
-            comp: CompState::new(),
-            util: UtilState::new(),
             gr: 0.0,
         }
     }
@@ -410,11 +91,8 @@ impl DevState {
     fn reset(&mut self, d: &Device, wet: f32) {
         self.wet.jump(wet);
         self.gr = 0.0;
-        match d.params() {
-            DeviceParams::Eq { .. } => self.eq.reset(d.eq_filters().sections()),
-            DeviceParams::Compressor(c) => self.comp.reset(c),
-            DeviceParams::Utility(u) => self.util.reset(u),
-        }
+        self.fx = d.fx_key();
+        d.with_fx(|fx, p| fx.reset(p));
     }
 }
 
@@ -533,19 +211,6 @@ impl ChanState {
             && self.sends[0].0 == MASTER
             && self.sends[0].1.cur == 1.0
             && !self.sends[0].1.moving()
-    }
-}
-
-/// Runs `buf` (interleaved stereo) through `sections` with state `z`.
-#[inline]
-fn run_eq(sections: &[Option<Biquad>], z: &mut Filter, buf: &mut [f32]) {
-    for (slot, sec) in sections.iter().enumerate() {
-        let Some(sec) = sec else { continue };
-        let z = &mut z[slot];
-        for f in buf.as_chunks_mut::<OUT_CHANNELS>().0 {
-            f[0] = sec.tick(f[0] as f64, &mut z[0]) as f32;
-            f[1] = sec.tick(f[1] as f64, &mut z[1]) as f32;
-        }
     }
 }
 
@@ -700,7 +365,7 @@ impl Graph {
 struct Bufs {
     /// A channel's input, through its chain.
     scratch: Box<[f32; CHUNK_LEN]>,
-    /// The same through the old EQ, while it crossfades to a new one.
+    /// Workspace for the device that is running.
     alt: Box<[f32; CHUNK_LEN]>,
     /// A channel's old clips summed, while they crossfade to the new ones;
     /// then a device's dry signal while it fades.
@@ -716,7 +381,7 @@ struct Bufs {
     done: u64,
 }
 
-/// Silence, for a compressor whose key channel is silent.
+/// Silence, for a device whose key channel is silent.
 static ZEROS: [f32; CHUNK_LEN] = [0.0; CHUNK_LEN];
 
 /// What devices need while they run.
@@ -730,6 +395,7 @@ struct Ctx<'a> {
     tap: Option<&'a mut rtrb::Producer<f32>>,
     tap_device: u64,
     rate: f64,
+    bpm: f64,
     ramp: u32,
     eq_fade: u32,
     settle: bool,
@@ -854,7 +520,7 @@ fn run_device(
     };
     let ds = &mut ctx.devs[s];
     let off = ds.wet.cur == 0.0 && !ds.wet.moving();
-    if fresh || (off && wet != 0.0) {
+    if fresh || ds.fx != d.fx_key() || (off && wet != 0.0) {
         // New to the chain, or back from bypass: from silence, fading in
         // unless settling.
         ds.reset(d, if settle { wet } else { 0.0 });
@@ -887,30 +553,29 @@ fn process_device(ctx: &mut Ctx, s: usize, d: &Device, settle: bool, buf: &mut [
         ctx.prev[..len].copy_from_slice(buf);
     }
     let ramp = if settle { 0 } else { ctx.ramp };
-    match d.params() {
-        DeviceParams::Eq { .. } => {
-            ds.eq.process(
-                d.eq_filters().sections(),
-                ctx.eq_fade,
-                buf,
-                &mut ctx.alt[..],
-            );
-        }
-        DeviceParams::Compressor(c) => {
-            let key = match d.sidechain {
-                None => None,
-                // A silent or missing key channel: nothing to react to.
-                Some(id) => Some(
-                    ctx.graph
-                        .slot(id)
-                        .filter(|&src| ctx.posted & (1 << src) != 0)
-                        .map_or(&ZEROS[..len], |src| &ctx.post[src][..len]),
-                ),
-            };
-            let gr = ds.comp.process(c, ctx.rate, ramp, buf, key);
-            ds.gr = ds.gr.min(gr);
-        }
-        DeviceParams::Utility(u) => ds.util.process(u, ctx.rate, ramp, buf),
+    let key = match d.sidechain {
+        None => None,
+        // A silent or missing key channel: nothing to react to.
+        Some(id) => Some(
+            ctx.graph
+                .slot(id)
+                .filter(|&src| ctx.posted & (1 << src) != 0)
+                .map_or(&ZEROS[..len], |src| &ctx.post[src][..len]),
+        ),
+    };
+    let mut io = Io {
+        buf: &mut *buf,
+        key,
+        scratch: &mut ctx.alt[..],
+        rate: ctx.rate,
+        bpm: ctx.bpm,
+        ramp,
+        fade: ctx.eq_fade,
+    };
+    // Another renderer in this device's effect (it shouldn't be: see
+    // `Project::detached`) leaves the block as it came.
+    if let Some(gr) = d.with_fx(|fx, p| fx.process(p, &mut io)) {
+        ds.gr = ds.gr.min(gr);
     }
     if fading {
         let fs = buf.as_chunks_mut::<OUT_CHANNELS>().0;
@@ -940,6 +605,10 @@ struct ChanMix<'a> {
 }
 
 /// Plays a project from a position, one buffer at a time.
+///
+/// Devices carry their running effects, so two renderers must not play the
+/// same snapshots at once: anything but the one live player renders a
+/// [`Project::detached`] copy (as [`render`] does).
 ///
 /// [`Renderer::process`] runs on the audio thread: it must never allocate,
 /// lock or block. `tests/realtime.rs` enforces the allocation rule.
@@ -1081,11 +750,11 @@ impl Renderer {
     /// Jumps to `pos`. Device tails from before the jump are dropped.
     pub fn seek(&mut self, pos: u64) {
         self.pos = pos;
-        for d in self.devs.iter_mut() {
-            *d.eq.z = [[[0.0; 2]; 2]; MAX_SECTIONS];
-            d.eq.fade_left = 0;
-            d.comp.gr = 0.0;
-            d.util.dz = [[0.0; 2]; 2];
+        let snapshots = [Some(&self.project), self.from.as_ref(), self.next.as_ref()];
+        for p in snapshots.into_iter().flatten() {
+            for (_, d) in p.devices() {
+                d.with_fx(|fx, _| fx.clear());
+            }
         }
     }
 
@@ -1340,6 +1009,7 @@ impl Renderer {
                 tap: tap.as_mut(),
                 tap_device: *tap_device,
                 rate,
+                bpm: project.bpm,
                 ramp,
                 eq_fade: (EQ_FADE_SECONDS * rate).round().max(1.0) as u32,
                 settle,
@@ -1405,6 +1075,7 @@ impl Renderer {
         } = mix;
         let block = self.blocks;
         let rate = self.project.sample_rate as f64;
+        let bpm = self.project.bpm;
         let (edit_left, edit_whole) = (self.edit_left as u64, self.edit_whole as f32);
         let Renderer {
             chans,
@@ -1514,6 +1185,7 @@ impl Renderer {
                 tap: tap.as_mut(),
                 tap_device: *tap_device,
                 rate,
+                bpm,
                 ramp,
                 eq_fade: (EQ_FADE_SECONDS * rate).round().max(1.0) as u32,
                 settle,
@@ -1627,10 +1299,11 @@ fn mix_clip(
 }
 
 /// Offline render of `frames` frames from `start`, through the same path as
-/// playback.
+/// playback, on effects of its own ([`Project::detached`]): it neither
+/// hears nor disturbs what playback has in its reverbs and delays.
 pub fn render(project: Arc<Project>, start: u64, frames: usize) -> Vec<f32> {
     let mut out = vec![0.0; frames * OUT_CHANNELS];
-    Renderer::new(project, start).process(&mut out);
+    Renderer::new(Arc::new(project.detached()), start).process(&mut out);
     out
 }
 
@@ -2010,5 +1683,109 @@ mod tests {
         b.tracks[1].sends = vec![crate::model::Send { to: 1, gain: 1.0 }];
         let out = side(&change(a, b, 4096), 0);
         assert!((out[4000] - 0.5).abs() < 1e-6);
+    }
+
+    /// A pad on track 4 with `chain`, and the loud square on track 1 as a
+    /// silent key (no sends).
+    fn keyed(chain: Vec<Device>) -> Project {
+        let mut p = routed(false);
+        let mut pad = p.tracks[0].clone();
+        pad.id = 4;
+        pad.chain = chain;
+        p.tracks[0].sends.clear();
+        p.tracks.push(pad);
+        p
+    }
+
+    #[test]
+    fn a_sidechained_limiter_ducks_to_a_silent_kick() {
+        use crate::device::{DeviceParams, LimiterParams};
+        let mut lim = Device::new(
+            9,
+            DeviceParams::Limiter(LimiterParams {
+                threshold_db: -20.0,
+                depth_db: 10.0,
+                attack_ms: 0.5,
+                ceiling_db: 0.0,
+                ..LimiterParams::default()
+            }),
+            RATE,
+        );
+        lim.sidechain = Some(1);
+        let mut p = keyed(vec![lim]);
+        let out = side(&render(Arc::new(p.clone()), 0, 4800), 0);
+        // The key (0.5, -6 dBFS) is 14 dB over: ducked by the 10 dB depth.
+        // Only the pad is heard, the key has no output.
+        let want = 0.5 * 10f32.powf(-10.0 / 20.0);
+        assert!((out[4000] - want).abs() < 0.005, "{} vs {want}", out[4000]);
+        // With the key muted, nothing to duck to.
+        p.tracks[0].muted = true;
+        let out = side(&render(Arc::new(p), 0, 4800), 0);
+        assert!((out[4000] - 0.5).abs() < 1e-4);
+    }
+
+    #[test]
+    fn a_reverb_rings_on_and_a_seek_drops_the_tail() {
+        use crate::device::{DeviceParams, ReverbParams};
+        let mut p = project(false);
+        p.tracks[0].clips[0].len = 2400;
+        p.tracks[0].chain = vec![Device::new(
+            9,
+            DeviceParams::Reverb(ReverbParams {
+                decay_s: 1.0,
+                ..ReverbParams::default()
+            }),
+            RATE,
+        )];
+        // The mix rings on for the decay past the last clip.
+        assert_eq!(p.tail_frames(), RATE as u64 + 480);
+        let p = Arc::new(p);
+        let mut r = Renderer::new(p.clone(), 0);
+        let mut buf = vec![0.0; 4800 * 2];
+        r.process(&mut buf);
+        let loud = |b: &[f32]| b.iter().fold(0.0f32, |m, x| m.max(x.abs()));
+        assert!(loud(&buf[3000 * 2..]) > 1e-3, "no tail after the clip");
+        // A jump past the clip: the tail from before it is gone.
+        r.seek(48_000);
+        r.process(&mut buf);
+        assert_eq!(loud(&buf), 0.0);
+        // An offline render in between hears none of this renderer's
+        // tail, and leaves it alone.
+        r.seek(0);
+        r.settle();
+        r.process(&mut buf);
+        let live = buf.clone();
+        let offline = render(p.clone(), 0, 4800);
+        assert_eq!(offline, live);
+        let mut next = vec![0.0; 4800 * 2];
+        r.process(&mut next);
+        assert_eq!(next, render(p, 0, 9600)[4800 * 2..]);
+    }
+
+    #[test]
+    fn a_device_setting_change_keeps_the_tail() {
+        use crate::device::{DelayParams, DeviceParams};
+        let delay = |feedback| {
+            DeviceParams::Delay(DelayParams {
+                sync: false,
+                time_ms: 20.0,
+                feedback,
+                mix: 0.5,
+                ..DelayParams::default()
+            })
+        };
+        let mut a = project(false);
+        a.tracks[0].clips[0].len = 600;
+        a.tracks[0].chain = vec![Device::new(9, delay(0.6), RATE)];
+        // The edit as the app makes it: a clone of the snapshot, changed.
+        let mut b = a.clone();
+        assert!(b.tracks[0].chain[0].set_params(delay(0.7), RATE));
+        let mut r = Renderer::new(Arc::new(a), 0);
+        let mut buf = vec![0.0; 1024 * 2];
+        r.process(&mut buf);
+        let _ = r.swap_project(Arc::new(b));
+        r.process(&mut buf);
+        // The echoes carry on through the change.
+        assert!(buf[..960 * 2].iter().any(|x| x.abs() > 0.05));
     }
 }

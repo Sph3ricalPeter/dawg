@@ -222,6 +222,9 @@ pub struct SessionState {
     /// what a mixdown covers. Both 0 when nothing is heard.
     pub start: u64,
     pub end: u64,
+    /// Frames the mix rings on after the last clip (reverb and delay
+    /// tails): playback and a mixdown run that much further.
+    pub tail: u64,
     /// Export saves the original file's clip in the file's own format rather
     /// than a mixdown.
     pub simple: bool,
@@ -924,6 +927,7 @@ impl Session {
                 .collect(),
             start: p.audible_span().map_or(0, |s| s.0),
             end: p.audible_span().map_or(0, |s| s.1),
+            tail: p.tail_frames(),
             simple: self.simple_clip().is_some(),
             dirty: self.dirty(),
             can_undo: !self.undo.is_empty(),
@@ -1221,7 +1225,12 @@ impl Session {
         let (start, end) = match range {
             Some((a, b)) if b > a => (a, b),
             Some(_) => return Err(SessionSaveError::Nothing),
-            None => p.audible_span().ok_or(SessionSaveError::Nothing)?,
+            // To the end of the last clip, and on until the reverb and
+            // delay tails have died away.
+            None => {
+                let (a, b) = p.audible_span().ok_or(SessionSaveError::Nothing)?;
+                (a, b + p.tail_frames())
+            }
         };
         let stereo = render(self.project.clone(), start, (end - start) as usize);
         let mono = p
@@ -1371,7 +1380,7 @@ impl Session {
     /// The most gain reduction (dB) each compressor applies to the mix over
     /// `range` (or where it plays), by device id.
     pub fn reduction(&self, range: Option<(u64, u64)>) -> Vec<(u64, f32)> {
-        let p = self.project.clone();
+        let p = Arc::new(self.project.detached());
         let Some((a, b)) = range.or_else(|| p.audible_span()) else {
             return Vec::new();
         };
@@ -1390,7 +1399,7 @@ impl Session {
         let comps: Vec<u64> = self
             .project
             .devices()
-            .filter(|(_, d)| d.kind() == crate::device::DeviceKind::Compressor)
+            .filter(|(_, d)| d.kind().has_sidechain())
             .map(|(_, d)| d.id)
             .collect();
         most.retain(|m| comps.contains(&m.0));

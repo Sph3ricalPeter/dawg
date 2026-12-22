@@ -3,6 +3,9 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 
 use crate::device::Device;
+
+/// The longest tail playback and export wait for after the last clip.
+pub const MAX_TAIL_SECONDS: f64 = 30.0;
 use crate::stretch;
 
 /// Decoded audio, interleaved `f32`, at the project sample rate.
@@ -619,6 +622,37 @@ impl Project {
     /// on one of `to`'s devices) would make a loop.
     pub fn would_loop(&self, from: u64, to: u64) -> bool {
         from == to || from == MASTER || self.feeds(to, from)
+    }
+
+    /// The project with a running effect of its own on every device, so
+    /// rendering it leaves the original's (the ones playback is using)
+    /// alone. Every offline render starts from this.
+    pub fn detached(&self) -> Project {
+        let mut p = self.clone();
+        for t in &mut p.tracks {
+            for d in &mut t.chain {
+                *d = d.copy(d.id);
+            }
+        }
+        for d in &mut p.master_chain {
+            *d = d.copy(d.id);
+        }
+        p
+    }
+
+    /// Frames the mix rings on after the last clip: the longest channel's
+    /// reverb and delay tails, and the master's. At most
+    /// [`MAX_TAIL_SECONDS`].
+    pub fn tail_frames(&self) -> u64 {
+        let tail = |chain: &[Device]| chain.iter().map(|d| d.tail(self.bpm)).sum::<f64>();
+        let channels = self
+            .tracks
+            .iter()
+            .filter(|t| !t.muted)
+            .map(|t| tail(&t.chain))
+            .fold(0.0, f64::max);
+        let seconds = (channels + tail(&self.master_chain)).min(MAX_TAIL_SECONDS);
+        (seconds * self.sample_rate as f64).ceil() as u64
     }
 
     /// Every device and the channel it's on ([`MASTER`] for the master).

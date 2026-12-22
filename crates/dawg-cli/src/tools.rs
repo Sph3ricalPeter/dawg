@@ -517,12 +517,66 @@ frames are at the session's rate; dB values are numbers.
 - set_track_mix {track, gain_db?, pan?, muted?, solo?} (gain -96..12, pan -1..1)
 Every track is a mixer channel: clips and incoming sends → its chain of devices → volume → pan → its sends. Channel 0 is the master.
 - set_send {from, to, gain_db} (adds or sets; to 0 is the master; -96..6, after the sender's volume), remove_send {from, to}. A new track sends to the master at 0 dB; a channel with no sends is silent. Sends and sidechains can't loop: such a call fails naming the channels.
-- add_device {channel, kind, index?, params?} (kind \"eq\"|\"compressor\"|\"utility\"; channel 0 is the master), set_device {device, params?, on?} (params: all of the device's settings, as get_project shows them), move_device {device, channel, index}, copy_device {device, channel, index}, remove_device {device}, set_sidechain {device, from} (a compressor's key channel, or null)
-  eq params: {kind: \"eq\", bands: [{kind, freq, gainDb, q, slope, on}]} (band kind: \"bell\"|\"low_shelf\"|\"high_shelf\"|\"low_cut\"|\"high_cut\"|\"notch\"|\"band_pass\"; slope: dB/octave for cuts; up to 12 bands)
-  compressor params: {kind: \"compressor\", thresholdDb (-60..0), ratio (1..20), attackMs (0.05..200), releaseMs (5..2000), kneeDb (0..24), makeupDb (-12..24), mix (0..1)}
-  utility params: {kind: \"utility\", gainDb (-48..24), width (0..2, 1 as is), mono, flipL, flipR, dc}
+";
+
+/// The commands after the device ones.
+const COMMANDS_END: &str = "\
 - set_track_eq {track, bands, bypass?}: shorthand for the bands of the track's first EQ device (added if it has none)
 - set_track_color {track, color} (0..7 or null), set_track_category {track, category} (drums, perc, bass, leads, pads, vox, fx, foley, ambience, music, ui, or null; names a \"Track N\" after it), set_tempo {bpm}, set_master_gain {gain_db} (-96..12)";
+
+/// The device commands and every kind's settings, from the kinds
+/// themselves, so a new kind documents itself.
+fn device_docs() -> String {
+    use dawg_core::fx::Unit;
+    use dawg_core::DeviceKind;
+    let tag = |k: &DeviceKind| {
+        serde_json::to_value(k)
+            .ok()
+            .and_then(|v| v.as_str().map(str::to_string))
+            .unwrap_or_default()
+    };
+    let kinds: Vec<String> = DeviceKind::ALL
+        .iter()
+        .map(|k| format!("\"{}\"", tag(k)))
+        .collect();
+    let keyed: Vec<&str> = DeviceKind::ALL
+        .iter()
+        .filter(|k| k.has_sidechain())
+        .map(|k| k.name())
+        .collect();
+    let mut out = format!(
+        "- add_device {{channel, kind, index?, params?}} (kind {}; channel 0 is the master), set_device {{device, params?, on?}} (params: all of the device's settings, as get_project shows them), move_device {{device, channel, index}}, copy_device {{device, channel, index}}, remove_device {{device}}, set_sidechain {{device, from}} (the key channel of a {}, or null; the key is only measured, never heard through the device, so a kick with no sends still keys it)\n",
+        kinds.join("|"),
+        keyed.join(" or "),
+    );
+    for k in DeviceKind::ALL {
+        let fields: Vec<String> = k
+            .fields()
+            .iter()
+            .map(|f| match f.unit {
+                Unit::Flag => f.key.to_string(),
+                _ => format!("{} ({}..{})", f.key, f.min, f.max),
+            })
+            .collect();
+        let settings = if *k == DeviceKind::Eq {
+            "bands: [{kind, freq, gainDb, q, slope, on}]} (band kind: \"bell\"|\"low_shelf\"|\"high_shelf\"|\"low_cut\"|\"high_cut\"|\"notch\"|\"band_pass\"; slope: dB/octave for cuts; up to 12 bands)".to_string()
+        } else {
+            format!("{}}}", fields.join(", "))
+        };
+        out += &format!(
+            "  {} params: {{kind: \"{}\", {settings}: {}\n",
+            tag(k),
+            tag(k),
+            k.about()
+        );
+    }
+    out
+}
+
+/// Every command `apply` takes, as its description lists them.
+fn commands_doc() -> String {
+    format!("{COMMANDS}{}{COMMANDS_END}", device_docs())
+}
 
 fn range_props() -> Value {
     json!({
@@ -569,7 +623,7 @@ pub fn list() -> Value {
           }), &["paths"]) },
         { "name": "get_selection", "description": "What the user has selected in the dawg window (clip ids, and a time range in frames): what \"this\" means. Only when the app is open.",
           "inputSchema": obj(json!({}), &[]) },
-        { "name": "apply", "description": format!("Edit the session: the commands apply together as one undo step named \"AI: <label>\", or none do.\n{COMMANDS}"),
+        { "name": "apply", "description": format!("Edit the session: the commands apply together as one undo step named \"AI: <label>\", or none do.\n{}", commands_doc()),
           "inputSchema": obj(json!({
               "commands": { "type": "array", "items": { "type": "object" } },
               "label": { "type": "string", "description": "A few words for the history, like \"tighten kick tail\". Inside a take, the take's label is used." }
@@ -579,7 +633,7 @@ pub fn list() -> Value {
         { "name": "end_take", "description": "Finish the take started with begin_take.", "inputSchema": obj(json!({}), &[]) },
         { "name": "undo", "description": "Undo the last edit.", "inputSchema": obj(json!({}), &[]) },
         { "name": "redo", "description": "Redo the last undone edit.", "inputSchema": obj(json!({}), &[]) },
-        { "name": "get_mix", "description": "The mixer as numbers: every channel (C1, C2… in order; the master is C0) with its volume, pan, mute, solo, sends, devices and their settings in real units, plus what it measures over the range (peak, RMS, LUFS of the channel's own output with its inputs, before the master) and each compressor's most gain reduction. How to hear the mix without listening.", "inputSchema": obj(json!({ "from": range_props()["from"], "to": range_props()["to"] }), &[]) },
+        { "name": "get_mix", "description": "The mixer as numbers: every channel (C1, C2… in order; the master is C0) with its volume, pan, mute, solo, sends, devices and their settings in real units, plus what it measures over the range (peak, RMS, LUFS of the channel's own output with its inputs, before the master) and each compressor's and limiter's most gain reduction. How to hear the mix without listening.", "inputSchema": obj(json!({ "from": range_props()["from"], "to": range_props()["to"] }), &[]) },
         { "name": "analyze", "description": "Measure the mix, a track or a clip: peak, RMS, integrated and short-term LUFS, crest factor, where sound starts and ends, onsets, spectral centroid, and an RMS curve in 100 ms steps.",
           "inputSchema": obj(range_props(), &[]) },
         { "name": "render_image", "description": "A waveform picture of the mix (one lane per track), a track or a clip. Red marks samples past 0 dBFS; faint lines are seconds.",
@@ -591,4 +645,21 @@ pub fn list() -> Value {
         { "name": "save_project", "description": "Save as a .dawg project, at `path` or where it was last saved.",
           "inputSchema": obj(json!({ "path": { "type": "string", "description": "Ends in .dawg." } }), &[]) },
     ])
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn every_device_kind_is_documented() {
+        let doc = super::commands_doc();
+        for kind in ["eq", "compressor", "limiter", "reverb", "delay", "utility"] {
+            assert!(
+                doc.contains(&format!("{kind} params: {{kind: \"{kind}\"")),
+                "{kind}"
+            );
+        }
+        assert!(doc.contains("thresholdDb (-60..0)"));
+        assert!(doc.contains("pingPong"));
+        assert!(doc.contains("- set_track_eq"));
+    }
 }

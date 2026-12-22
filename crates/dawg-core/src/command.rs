@@ -592,15 +592,7 @@ impl Command {
                 let t = track_index(p, *track)?;
                 let src = p.tracks[t].clone();
                 let id = p.new_id();
-                let chain = src
-                    .chain
-                    .iter()
-                    .map(|d| {
-                        let mut d = d.clone();
-                        d.id = p.new_id();
-                        d
-                    })
-                    .collect();
+                let chain = src.chain.iter().map(|d| d.copy(p.new_id())).collect();
                 let name = copy_name(p, &src.name);
                 p.tracks.insert(
                     t + 1,
@@ -674,7 +666,7 @@ impl Command {
                     }
                 }
                 if copy {
-                    d.id = p.new_id();
+                    d = d.copy(p.new_id());
                 } else {
                     chain_mut(p, c)?.remove(i);
                 }
@@ -765,9 +757,7 @@ impl Command {
                 }
                 let rate = p.sample_rate;
                 let t = track_index(p, *track)?;
-                let params = DeviceParams::Eq {
-                    bands: bands.clone(),
-                };
+                let params = DeviceParams::eq(bands);
                 let i = match p.tracks[t]
                     .chain
                     .iter()
@@ -1263,7 +1253,7 @@ mod tests {
         let eq = |p: &Project| p.tracks[0].chain[0].clone();
         let p = set(2, None).apply(&project()).unwrap();
         assert_eq!(p.tracks[0].chain.len(), 1);
-        assert_eq!(eq(&p).eq_filters().bands().len(), 2);
+        assert_eq!(eq(&p).eq_filters().unwrap().bands().len(), 2);
         assert!(eq(&p).active());
         let q = set(2, Some(true)).apply(&p).unwrap();
         assert!(!eq(&q).active() && !eq(&q).on);
