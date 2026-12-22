@@ -24,8 +24,10 @@ Plan and spec: the "dawg: design" Claude Doc. UI reference: the design mockup
   as silence and can be relinked), `resample` (offline rate conversion for added files),
   `stretch` (offline clip time-stretch and pitch-shift: a phase vocoder cut
   at onsets; a clip keeps the result in `Clip::audio`), `eq` (the EQ
-  device's biquads), `device` (a channel's chain: EQ, Compressor,
-  Utility, each with an id, power and a sidechain input), `analysis`
+  device's biquads), `device` (a channel's chain of devices, each with an
+  id, power and a sidechain input) and `fx` (what each kind of device does:
+  EQ, Compressor, Limiter, Reverb, Delay, Utility; see "Adding a device"),
+  `analysis`
   (peak, LUFS, onsets, centroid: what an agent "hears"), `player`
   (the audio callback minus the device, plus the EQ analyser's tap and
   compressor gain reduction), `peaks`. Every track is a mixer channel
@@ -92,7 +94,8 @@ Plan and spec: the "dawg: design" Claude Doc. UI reference: the design mockup
   (`npm run dev`, then `/gallery.html`; dev only, not shipped). The rules
   are in `design/design-system.md` in the project files.
   Mixer and chain: `components/ChainPanel.tsx` (the selected channel's
-  device cards; bodies in `Devices.tsx`), `components/MixerPanel.tsx`
+  device cards; each kind's card, name, defaults and hints are a file in
+  `src/devices`, built from `devices/kit.tsx`), `components/MixerPanel.tsx`
   (strips, route row, cables, meters drawn on one canvas),
   `RouteMenus.tsx` (sends, sidechain, add device), `lib/mixer.ts` (channel
   numbers, loop checks as the engine's), `lib/chain-edit.ts` (edits as
@@ -124,6 +127,28 @@ Plan and spec: the "dawg: design" Claude Doc. UI reference: the design mockup
 - `.github/workflows`: `ci.yml` (checks, tests, Windows "dawg dev" installer
   artifact) and `release.yml` (tag → signed installer + `latest.json`).
 
+## Adding a device
+
+A device kind is plug and play: two files and three lines.
+
+- Engine: a file in `crates/dawg-core/src/fx` with its params (a serde
+  struct in real units, `camelCase`, `default`), its `FIELDS` table (name,
+  JSON key, unit, range) and an `impl Fx` (`new` allocates everything,
+  `process` runs on the audio thread, `tail` says how long it rings on).
+  Then one line in `device.rs`'s `devices!` list and a `pub mod` in
+  `fx/mod.rs`. The kind, project file format, commands, clamping, history
+  lines and the agent's tool docs (`tools.rs::device_docs`) follow from the
+  table. `SIDECHAIN = true` gives it an "Input from" and `io.key`.
+- UI: its params in `lib/api.ts`'s `DeviceParams`, a file in `src/devices`
+  exporting a `DeviceDef` (name, hint, defaults, `Body` built from `Knobs`,
+  `Toggle` and `GrMeter`), and a line in `devices/index.ts`.
+- A device carries its running effect (`Device`'s clones share it), which
+  is how a reverb's tail survives each new snapshot. So copy a device under
+  a new id with `Device::copy`, never by changing a clone's id, and render
+  offline from `Project::detached()` (as `render()` does): two renderers
+  must not run the same device at once.
+- No latency compensation yet: the limiter's lookahead delays its channel.
+
 ## Commands
 
 ```bash
@@ -143,7 +168,8 @@ npm run build:dev   # local installable "dawg dev" build
   sound. `Renderer` ramps volume, pan, mute/solo, clip gain and master over
   `RAMP_SECONDS`, crossfades a changed EQ over `EQ_FADE_SECONDS`, fades devices in and out
   as they're added, removed or bypassed, ramps sends and compressor
-  settings, and
+  settings (an effect smooths its own: a `Ramp` per gain, a glide for delay
+  times), and
   crossfades a track whose clips sound different (moved, trimmed,
   stretched, faded, enveloped, added, deleted, or the track added or
   deleted) from the old clips to the new over `EDIT_FADE_SECONDS`, before

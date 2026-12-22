@@ -1,4 +1,5 @@
 import { type DeviceKind, type DeviceState } from "@/lib/api";
+import { DEVICE_KINDS, deviceDef } from "@/devices";
 import { commitDrag, removeSend, setSend } from "@/lib/chain-edit";
 import { fmtDb, MIN_GAIN_DB } from "@/lib/format";
 import { knobControl } from "@/lib/knob";
@@ -7,9 +8,6 @@ import {
   channelName,
   channelNumber,
   chainOf,
-  DEVICE_HINTS,
-  DEVICE_KINDS,
-  DEVICE_NAMES,
   MAX_DEVICES,
   mixerOrder,
   SEND_MAX_DB,
@@ -92,7 +90,7 @@ export function SendMenu({ from, at, onClose }: { from: number; at: MenuAt; onCl
   );
 }
 
-/** A compressor's "Input from": its own signal, or another channel's. */
+/** A device's "Input from": its own signal, or another channel's. */
 export function SidechainMenu({ device, channel, at, onClose }: { device: DeviceState; channel: number; at: MenuAt; onClose: () => void }) {
   const session = useSession((s) => s.session);
   const tracks = useTracks();
@@ -139,7 +137,7 @@ export function AddDeviceMenu({ channel, index, at, onClose }: { channel: number
   return (
     <PopMenu at={at} onClose={onClose} title={`Add to ${channelName(session, channel)}`}>
       {DEVICE_KINDS.map((k) => (
-        <MenuItem key={k} close={onClose} disabled={full} hint={DEVICE_HINTS[k]} label={DEVICE_NAMES[k]} run={() => add(k)} />
+        <MenuItem key={k} close={onClose} disabled={full} hint={deviceDef(k).hint} label={deviceDef(k).name} run={() => add(k)} />
       ))}
       {full && <MenuNote>A chain holds {MAX_DEVICES} devices</MenuNote>}
     </PopMenu>
@@ -153,7 +151,7 @@ export function DeviceMenu({ device, channel, at, onClose }: { device: DeviceSta
   const chain = chainOf(session, channel);
   const i = chain.findIndex((d) => d.id === device.id);
   return (
-    <PopMenu at={at} onClose={onClose} title={DEVICE_NAMES[device.kind]}>
+    <PopMenu at={at} onClose={onClose} title={deviceDef(device.kind).name}>
       <MenuItem
         close={onClose}
         label={device.on ? "Bypass" : "Enable"}

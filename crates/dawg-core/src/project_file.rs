@@ -19,7 +19,8 @@
 //! and `eqBypass`; 3 adds clip `fadeInCurve`, `fadeOutCurve` and `reversed`;
 //! 4 adds `masterGain`; 5 adds `bpm` and track `color`; 6 adds track
 //! `category`; 7 adds track `chain`, `sends` and `lane` and the
-//! `masterChain` (a version 2 to 6 track `eq` opens as an EQ device).
+//! `masterChain` (a version 2 to 6 track `eq` opens as an EQ device); 8 adds
+//! the limiter, reverb and delay device kinds.
 
 use std::fmt;
 use std::io;
@@ -32,7 +33,7 @@ use crate::eq::EqBand;
 use crate::model::{EnvPoint, FadeCurve, Project, Send, DEFAULT_BPM};
 
 /// The format this build writes, and the newest it reads.
-pub const FORMAT_VERSION: u32 = 7;
+pub const FORMAT_VERSION: u32 = 8;
 /// File extension, without the dot.
 pub const EXTENSION: &str = "dawg";
 /// The `format` tag, so a stray JSON file isn't taken for a project.

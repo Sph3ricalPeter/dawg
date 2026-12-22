@@ -56,7 +56,7 @@ export interface EqBand {
 }
 
 /** Mirrors `dawg_core::device::DeviceKind`. */
-export type DeviceKind = "eq" | "compressor" | "utility";
+export type DeviceKind = "eq" | "compressor" | "limiter" | "reverb" | "delay" | "utility";
 
 /** Mirrors `dawg_core::device::CompParams`. */
 export interface CompParams {
@@ -81,10 +81,61 @@ export interface UtilityParams {
   dc: boolean;
 }
 
-/** Mirrors `dawg_core::device::DeviceParams` (serde tag "kind"). */
+/** Mirrors `dawg_core::device::LimiterParams`. */
+export interface LimiterParams {
+  /** Gain into the limiter. */
+  gainDb: number;
+  /** The loudest the output gets. */
+  ceilingDb: number;
+  releaseMs: number;
+  /** Delays the channel by as much. */
+  lookaheadMs: number;
+  /** Ducking (with a sidechain): the key level where it starts. */
+  thresholdDb: number;
+  /** Ducking: how fast it pulls down. */
+  attackMs: number;
+  /** Ducking: the most it pulls down. */
+  depthDb: number;
+}
+
+/** Mirrors `dawg_core::device::ReverbParams`. */
+export interface ReverbParams {
+  /** Wet share, 0 to 1. */
+  mix: number;
+  /** Room size, 0 to 1. */
+  size: number;
+  /** Seconds for the tail to fall 60 dB. */
+  decayS: number;
+  predelayMs: number;
+  /** Highs above this die sooner. */
+  dampHz: number;
+  lowCutHz: number;
+}
+
+/** Mirrors `dawg_core::device::DelayParams`. */
+export interface DelayParams {
+  /** Follow the tempo (`beats`) instead of `timeMs`. */
+  sync: boolean;
+  /** The delay in quarter notes when synced. */
+  beats: number;
+  timeMs: number;
+  /** 0 to 0.95. */
+  feedback: number;
+  /** Wet share, 0 to 1. */
+  mix: number;
+  pingPong: boolean;
+  highCutHz: number;
+  lowCutHz: number;
+}
+
+/** Mirrors `dawg_core::device::DeviceParams` (serde tag "kind"). A new
+ * kind is a line here and a file in `src/devices`. */
 export type DeviceParams =
   | { kind: "eq"; bands: EqBand[] }
   | ({ kind: "compressor" } & CompParams)
+  | ({ kind: "limiter" } & LimiterParams)
+  | ({ kind: "reverb" } & ReverbParams)
+  | ({ kind: "delay" } & DelayParams)
   | ({ kind: "utility" } & UtilityParams);
 
 /** Mirrors `dawg_core::device::DeviceEntry`: a device in a chain. */
@@ -168,6 +219,8 @@ export interface SessionState {
   sources: SourceState[];
   /** What a mixdown covers: first clip heard to the end of the last. */
   start: number;
+  /** Frames the mix rings on after the last clip: reverb and delay tails. */
+  tail: number;
   end: number;
   /** Export saves the original file's clip as is, not a mixdown. */
   simple: boolean;

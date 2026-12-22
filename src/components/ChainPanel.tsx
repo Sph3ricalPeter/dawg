@@ -3,11 +3,11 @@ import { MASTER, type DeviceState } from "@/lib/api";
 import { bypassAll, setDeviceOn } from "@/lib/chain-edit";
 import { startDrag } from "@/lib/drag";
 import { fmtDb } from "@/lib/format";
-import { chanLabel, channelName, channelNumber, chainOf, deviceNames, fmtPan, MASTER_COLOR } from "@/lib/mixer";
+import { deviceDef, deviceNames } from "@/devices";
+import { chanLabel, channelName, channelNumber, chainOf, fmtPan, MASTER_COLOR } from "@/lib/mixer";
 import { type MenuAt, under } from "@/lib/popup";
 import { trackColor } from "@/lib/timeline";
 import { useMasterChain, useSession, useTracks } from "@/stores/session-store";
-import { CompressorBody, EqBody, UtilityBody } from "./Devices";
 import { PanelHead } from "./Dock";
 import { AddDeviceMenu, DeviceMenu, SendMenu, SidechainMenu } from "./RouteMenus";
 import { CloseButton, PowerButton } from "@/ui/Button";
@@ -50,6 +50,7 @@ export function DeviceCard({
 }) {
   const session = useSession((s) => s.session);
   const tracks = useTracks();
+  const def = deviceDef(device.kind);
   const sc = device.sidechain;
   const scLabel = session && sc != null ? chanLabel({ ...session, tracks }, sc) : "Off";
   const power = (
@@ -79,12 +80,8 @@ export function DeviceCard({
         {power}
         <span className="cn">{name}</span>
         {!folded && <span className="sp" />}
-        {!folded && device.kind === "compressor" && (
-          <button
-            className={`hb${sc != null ? " lit" : ""}`}
-            onClick={(e) => onSidechain(under(e.currentTarget))}
-            data-hint="Sidechain input: let another channel drive this compressor"
-          >
+        {!folded && def.sidechain && (
+          <button className={`hb${sc != null ? " lit" : ""}`} onClick={(e) => onSidechain(under(e.currentTarget))} data-hint={def.sidechain}>
             Sidechain: {scLabel}
           </button>
         )}
@@ -94,14 +91,7 @@ export function DeviceCard({
           </button>
         )}
       </div>
-      {!folded &&
-        (device.kind === "eq" ? (
-          <EqBody device={device} color={color} listen={listen} />
-        ) : device.kind === "compressor" ? (
-          <CompressorBody device={device} />
-        ) : (
-          <UtilityBody device={device} />
-        ))}
+      {!folded && <def.Body device={device} color={color} listen={listen} />}
     </div>
   );
 }
@@ -282,7 +272,7 @@ export function ChainPanel() {
           ))}
           {!nDev && (
             <div className="chempty dim">
-              No devices on {channelName(s, id)} yet. Click <b>+</b> to add an EQ, a compressor or a utility.
+              No devices on {channelName(s, id)} yet. Click <b>+</b> to add an EQ, a compressor, a limiter, a reverb or a delay.
             </div>
           )}
           <button className="addcard" onClick={(e) => setMenu({ kind: "add", at: under(e.currentTarget) })} data-hint="Add a device">

@@ -3570,8 +3570,38 @@ body.sizing-v * {
   gap: 6px 4px;
   align-content: start;
 }
-.kgrid.two {
+.kgrid.c2 {
   grid-template-columns: repeat(2, 58px);
+}
+.kgrid.c3 {
+  grid-template-columns: repeat(3, 58px);
+}
+/* Groups of knobs stacked in a card, and a named group (the limiter's
+   ducking controls) that dims while it has nothing to act on. */
+.kcol {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-height: 0;
+}
+.kgroup {
+  display: flex;
+  align-items: stretch;
+  gap: 4px;
+  padding-top: 6px;
+  border-top: 1px solid var(--line);
+}
+.kgroup .kcap {
+  writing-mode: vertical-rl;
+  transform: rotate(180deg);
+  text-align: center;
+  font-size: var(--fs-xs);
+  color: var(--text-faint);
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+}
+.kgroup.idle .kgrid {
+  opacity: 0.45;
 }
 .grm {
   width: 34px;

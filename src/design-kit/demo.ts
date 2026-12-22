@@ -161,6 +161,7 @@ export const STATE: SessionState = {
   sources: SOURCES,
   start: 0,
   end: 8 * BAR,
+  tail: 0,
   simple: false,
   dirty: true,
   canUndo: true,

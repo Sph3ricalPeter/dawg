@@ -8,7 +8,8 @@ import { type ReactNode, useEffect, useLayoutEffect, useRef, useState } from "re
 import type { DeviceKind, DeviceState, TrackState } from "@/lib/api";
 import { MASTER } from "@/lib/api";
 import type { KnobControl } from "@/lib/knob";
-import { defaultParams, deviceNames, MASTER_COLOR } from "@/lib/mixer";
+import { defaultParams, deviceNames } from "@/devices";
+import { MASTER_COLOR } from "@/lib/mixer";
 import { trackColor } from "@/lib/timeline";
 import { useSession } from "@/stores/session-store";
 import { App, EmptyState as AppEmptyState, StatusBar as AppStatusBar } from "@/App";
@@ -384,14 +385,20 @@ export function MixerPanel() {
 /* Chain                                                               */
 /* ------------------------------------------------------------------ */
 
+/** A device of `kind` at its defaults. */
+const plain = (kind: DeviceKind) => (id: number, on: boolean) => ({ id, on, sidechain: null, ...defaultParams(kind) }) as DeviceState;
+
 const DEVICES: Record<DeviceKind, (id: number, on: boolean) => DeviceState> = {
   eq: eqDevice,
   compressor: compDevice,
+  limiter: plain("limiter"),
+  reverb: plain("reverb"),
+  delay: plain("delay"),
   utility: utilityDevice,
 };
 
 /** A device card: power, name, menu and its controls. `kind`: eq,
- * compressor or utility. */
+ * compressor, limiter, reverb, delay or utility. */
 export function DeviceCard({
   kind = "compressor",
   name,
@@ -409,7 +416,6 @@ export function DeviceCard({
 }) {
   const id = useId();
   const device = (DEVICES[kind] ?? DEVICES.compressor)(id, on === undefined ? true : flag(on));
-  void defaultParams;
   return (
     <WithSession>
       <div className="cards kit-cards">
