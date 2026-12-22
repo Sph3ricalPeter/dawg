@@ -12,6 +12,8 @@ import { stepText } from "@/lib/history";
 import { Master } from "./Master";
 import { Bpm, Lcd, TimelineMenu } from "./TimeControls";
 import { UpdateIndicator } from "./UpdateIndicator";
+import { Icon } from "@/ui/Icon";
+import { ToolButton } from "@/ui/Button";
 import { PanelsMenu } from "./PanelsMenu";
 
 function windowAction(action: "minimize" | "toggleMaximize") {
@@ -23,17 +25,14 @@ function BrowserToggle() {
   const scratch = useSession((s) => !!s.session?.scratch);
   const open = useBrowser((s) => (scratch ? s.openScratch : s.open));
   return (
-    <button
-      className={`tb${open ? " on" : ""}`}
+    <ToolButton
+      on={open}
       id="tBrowser"
       aria-label="Browser"
       data-tip="Browser (Ctrl+Alt+B)"
       onClick={() => useBrowser.getState().toggle()}
-    >
-      <svg viewBox="0 0 16 16">
-        <path d="M2 3h12v10H2zM3.5 4.5v7h3v-7z" />
-      </svg>
-    </button>
+      icon="browser"
+    />
   );
 }
 
@@ -59,48 +58,33 @@ function Transport() {
         <BrowserToggle />
       </div>
       <div className="tg">
-        <button
-          className={`tb${playing ? " on" : ""}`}
+        <ToolButton
+          on={playing}
           id="tPlay"
           aria-label={playing ? "Stop" : "Play"}
           data-tip="Play / stop (Space)"
           disabled={!session}
           onClick={() => void store().togglePlay()}
-        >
-          <svg viewBox="0 0 16 16">
-            <path d="M4 2.5v11l9-5.5z" />
-          </svg>
-        </button>
-        <button
-          className="tb"
+          icon="play"
+        />
+        <ToolButton
           aria-label="Stop and return"
           data-tip="Stop and return to where playback started"
           disabled={!session}
           onClick={() => {
             void store().stop();
           }}
-        >
-          <svg viewBox="0 0 16 16">
-            <path d="M3.5 3.5h9v9h-9z" />
-          </svg>
-        </button>
-        <button
-          className={`tb${loop ? " on" : ""}`}
+          icon="stop"
+        />
+        <ToolButton
+          on={loop}
           aria-label="Loop"
           aria-pressed={loop}
           data-tip={`Loop (L) · ${hasRange ? "the range" : "from 0 to the end of the last clip"}`}
           disabled={!session}
           onClick={() => store().toggleLoop()}
-        >
-          <svg
-            viewBox="0 0 16 16"
-            fill="none"
-            stroke="currentColor"
-            strokeWidth="1.4"
-          >
-            <path d="M4 5.5h7.5a2 2 0 0 1 2 2v.5M12 10.5H4.5a2 2 0 0 1-2-2V8M9.5 3.5l2 2-2 2M6.5 12.5l-2-2 2-2" />
-          </svg>
-        </button>
+          icon="loop"
+        />
       </div>
       <div className="tg">
         <Lcd />
@@ -114,29 +98,22 @@ function Transport() {
       <Master />
       <PanelsMenu />
       <div className="tg histwrap">
-        <button
-          className={`tb hb${historyOpen ? " on" : ""}`}
+        <ToolButton
+          className="hb"
+          on={historyOpen}
           id="tHist"
           aria-label="History"
           data-tip="History (Ctrl+H)"
           disabled={!session}
           onClick={() => store().toggleHistory()}
+          icon="history"
         >
-          <svg
-            viewBox="0 0 16 16"
-            fill="none"
-            stroke="currentColor"
-            strokeWidth="1.4"
-          >
-            <path d="M2.5 8a5.5 5.5 0 1 0 1.6-3.9M2.5 2.5v2.6h2.6M8 5v3.2l2.2 1.4" />
-          </svg>
           <span className="car">▾</span>
-        </button>
+        </ToolButton>
         {historyOpen && session && (
           <HistoryPanel onClose={() => store().toggleHistory(false)} />
         )}
-        <button
-          className="tb"
+        <ToolButton
           data-tip={
             undoLabel
               ? `Undo ${undoLabel} (Ctrl+Z)`
@@ -145,13 +122,9 @@ function Transport() {
           aria-label={undoLabel ? `Undo ${undoLabel}` : "Undo"}
           disabled={!canUndo}
           onClick={() => void store().undo()}
-        >
-          <svg viewBox="0 0 16 16">
-            <path d="M6 3 1.5 7 6 11V8.5h4a2.5 2.5 0 0 1 0 5H8V15h2a4 4 0 0 0 0-8H6z" />
-          </svg>
-        </button>
-        <button
-          className="tb"
+          icon="undo"
+        />
+        <ToolButton
           data-tip={
             redoLabel
               ? `Redo ${redoLabel} (Ctrl+Y)`
@@ -160,11 +133,8 @@ function Transport() {
           aria-label={redoLabel ? `Redo ${redoLabel}` : "Redo"}
           disabled={!canRedo}
           onClick={() => void store().redo()}
-        >
-          <svg viewBox="0 0 16 16" style={{ transform: "scaleX(-1)" }}>
-            <path d="M6 3 1.5 7 6 11V8.5h4a2.5 2.5 0 0 1 0 5H8V15h2a4 4 0 0 0 0-8H6z" />
-          </svg>
-        </button>
+          icon="redo"
+        />
       </div>
     </div>
   );
@@ -189,8 +159,7 @@ export function TitleBar({ info }: { info: AppInfo | null }) {
       <div className="tright" data-tauri-drag-region>
         <UpdateIndicator />
         <div className="tg">
-          <button
-            className="tb"
+          <ToolButton
             id="tExport"
             aria-label="Export"
             disabled={!session}
@@ -200,37 +169,28 @@ export function TitleBar({ info }: { info: AppInfo | null }) {
                 ? "Export (Ctrl+S) · the dialog starts on the original file; saving there replaces it, with a backup"
                 : "Export a mixdown (Ctrl+R)"
             }
-          >
-            <svg viewBox="0 0 16 16">
-              <path d="M8 10V2.5M5 5.2 8 2.3l3 2.9M2.5 9.5v3.5h11V9.5" />
-            </svg>
-          </button>
+            icon="export"
+          />
         </div>
         <div className="winctl">
           <button
             aria-label="Minimize"
             onClick={() => windowAction("minimize")}
           >
-            <svg viewBox="0 0 10 10">
-              <path d="M0 5h10" />
-            </svg>
+<Icon name="minimize" />
           </button>
           <button
             aria-label="Maximize"
             onClick={() => windowAction("toggleMaximize")}
           >
-            <svg viewBox="0 0 10 10">
-              <path d="M.5.5h9v9h-9z" />
-            </svg>
+<Icon name="maximize" />
           </button>
           <button
             className="close"
             aria-label="Close"
             onClick={() => void requestClose()}
           >
-            <svg viewBox="0 0 10 10">
-              <path d="M0 0l10 10M10 0 0 10" />
-            </svg>
+<Icon name="win-close" />
           </button>
         </div>
       </div>

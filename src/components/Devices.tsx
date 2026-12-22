@@ -25,13 +25,14 @@ import { type KnobControl, knobControl } from "@/lib/knob";
 import { paramsOf } from "@/lib/mixer";
 import { choice, setSetting } from "@/lib/settings";
 import { useSession } from "@/stores/session-store";
-import { Knob } from "./Knob";
+import { type Concern, KnobField } from "@/ui/Knob";
+import { RELEASE_DB } from "@/ui/meter-law";
+import { alpha, KNOB, token } from "@/ui/tokens";
+import { CloseButton, PowerButton } from "@/ui/Button";
 
 /* ------------------------------------------------------------------ */
 /* Knobs with real units                                               */
 /* ------------------------------------------------------------------ */
-
-type Concern = "vol" | "pan" | "time";
 
 /** A device parameter: its range, unit and what its knob colour means. */
 export interface ParamDef<K extends string> {
@@ -82,7 +83,7 @@ export function ParamKnob<K extends string>({
   value,
   reset,
   onValue,
-  size = 28,
+  size = KNOB.lg,
 }: {
   def: ParamDef<K>;
   value: number;
@@ -92,16 +93,16 @@ export function ParamKnob<K extends string>({
 }) {
   const ctl: KnobControl = knobControl(norm(def, value), TRAVEL, (n, done) => onValue(tidy(def, denorm(def, n)), done));
   return (
-    <div
-      className="pk"
-      {...ctl}
-      onDoubleClick={() => onValue(reset, true)}
-      data-hint={`${def.label} ${fmtParam(def, value)} · ${def.hint} · drag up or down (Shift fine) · double-click resets`}
-    >
-      <Knob f={norm(def, value)} size={size} color={`var(--k-${def.concern})`} />
-      <b className="mono">{fmtParam(def, value)}</b>
-      <label>{def.label}</label>
-    </div>
+    <KnobField
+      label={def.label}
+      value={fmtParam(def, value)}
+      f={norm(def, value)}
+      size={size}
+      concern={def.concern}
+      control={ctl}
+      onReset={() => onValue(reset, true)}
+      hint={`${def.label} ${fmtParam(def, value)} · ${def.hint} · drag up or down (Shift fine) · double-click resets`}
+    />
   );
 }
 
@@ -156,10 +157,10 @@ function GrMeter({ device }: { device: number }) {
       }
       const x = c.getContext("2d");
       if (!x) return;
-      x.fillStyle = "#060606";
+      x.fillStyle = token("--meter-bg");
       x.fillRect(0, 0, w, h);
       const f = clamp(shown / GR_RANGE, 0, 1);
-      x.fillStyle = "#e07a3c";
+      x.fillStyle = token("--gr");
       x.fillRect(0, 0, w, Math.round(f * h));
       const t = shown >= 0.05 ? `−${shown.toFixed(1)}` : "0.0";
       if (text.current && t !== lastText) text.current.textContent = lastText = t;
@@ -171,7 +172,7 @@ function GrMeter({ device }: { device: number }) {
     return onFrame((_, dt) => {
       const gr = useSession.getState().reduction[device] ?? 0;
       // Attack instant, release at 24 dB/s, as the level meters.
-      shown = gr >= shown ? gr : Math.max(gr, shown - 24 * dt);
+      shown = gr >= shown ? gr : Math.max(gr, shown - RELEASE_DB * dt);
       draw();
     });
   }, [playing, device]);
@@ -372,18 +373,18 @@ export function EqBody({ device, color, listen }: { device: DeviceState & { kind
       for (const hz of GRID_HZ) {
         if (hz > top) continue;
         const gx = Math.round(ax.x(hz)) + 0.5;
-        x.fillStyle = "#1f1f1f";
+        x.fillStyle = token("--line");
         x.fillRect(gx, 0, 1, h);
-        x.fillStyle = "#5a5a5a";
+        x.fillStyle = token("--fill-strong");
         x.fillText(fmtHzShort(hz), gx + 3, h - 12);
       }
       const step = range <= 12 ? 6 : 10;
       for (let db = -range; db <= range; db += step) {
         const gy = Math.round(y(db)) + 0.5;
-        x.fillStyle = db === 0 ? "#2e2e2e" : "#1a1a1a";
+        x.fillStyle = db === 0 ? token("--line-dash") : token("--bg-3");
         x.fillRect(0, gy, w, 1);
         if (db !== -range && db !== range) {
-          x.fillStyle = "#5a5a5a";
+          x.fillStyle = token("--fill-strong");
           x.fillText(`${db > 0 ? "+" : ""}${db}`, w - 22, gy + 2);
         }
       }
@@ -402,9 +403,9 @@ export function EqBody({ device, color, listen }: { device: DeviceState & { kind
         }
         x.lineTo(w, h);
         x.closePath();
-        x.fillStyle = "rgba(255,255,255,.07)";
+        x.fillStyle = alpha("--white", 0.07);
         x.fill();
-        x.strokeStyle = "rgba(255,255,255,.16)";
+        x.strokeStyle = alpha("--white", 0.16);
         x.lineWidth = 1;
         x.stroke();
       }
@@ -446,7 +447,7 @@ export function EqBody({ device, color, listen }: { device: DeviceState & { kind
       x.lineTo(w, y(0));
       x.lineTo(0, y(0));
       x.closePath();
-      x.fillStyle = selected ? "rgba(255,255,255,.10)" : "rgba(255,255,255,.04)";
+      x.fillStyle = selected ? alpha("--white", 0.1) : alpha("--white", 0.04);
       x.fill();
     });
     x.beginPath();
@@ -455,7 +456,7 @@ export function EqBody({ device, color, listen }: { device: DeviceState & { kind
       if (i === 0) x.moveTo(0, py);
       else x.lineTo(i * 2, py);
     });
-    x.strokeStyle = off ? "#6b6b6b" : color;
+    x.strokeStyle = off ? token("--text-faint") : color;
     x.lineWidth = 2;
     x.stroke();
   }, [bands, off, size, range, rate, sel, color, top]);
@@ -528,13 +529,18 @@ export function EqBody({ device, color, listen }: { device: DeviceState & { kind
     hint: string,
     concern: Concern,
   ) => (
-    <div className="eqk" {...onDown} onDoubleClick={onReset ?? undefined} data-hint={hint}>
-      <Knob f={f} bipolar={bipolar} size={26} color={`var(--k-${concern})`} />
-      <div>
-        <div className="eql">{label}</div>
-        <div className="eqv mono">{value}</div>
-      </div>
-    </div>
+    <KnobField
+      layout="side"
+      label={label}
+      value={value}
+      f={f}
+      bipolar={bipolar}
+      size={KNOB.side}
+      concern={concern}
+      control={onDown}
+      onReset={onReset ?? undefined}
+      hint={hint}
+    />
   );
 
   const lf = (hz: number) => (Math.log(hz) - Math.log(MIN_FREQ)) / (Math.log(MAX_FREQ) - Math.log(MIN_FREQ));
@@ -599,10 +605,8 @@ export function EqBody({ device, color, listen }: { device: DeviceState & { kind
                   </option>
                 ))}
               </select>
-              <button className={`pw${band.on ? "" : " off"}`} onClick={() => setBand(sel, { ...band, on: !band.on }, false)} data-hint="Turns this band on or off" />
-              <button className="eqx" onClick={() => remove(sel)} data-hint="Deletes this band (or right-click it)">
-                ✕
-              </button>
+              <PowerButton on={band.on} onClick={() => setBand(sel, { ...band, on: !band.on }, false)} data-hint="Turns this band on or off" />
+              <CloseButton onClick={() => remove(sel)} data-hint="Deletes this band (or right-click it)" />
             </div>
             <div className="eqrow knobs">
               {knob(

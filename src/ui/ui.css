@@ -1,0 +1,323 @@
+/* The shared components in src/ui. Values come from tokens.css; screens
+   place these components but don't restyle them. Loads before styles.css. */
+
+/* ------------------------------------------------------------------ */
+/* KnobField: a knob with its value and name (ui/Knob.tsx).             */
+.kf {
+  display: flex;
+  border-radius: var(--r-md);
+  cursor: ns-resize;
+}
+.kf svg {
+  display: block;
+  overflow: visible;
+  pointer-events: none;
+}
+.kf .kl {
+  cursor: inherit;
+}
+.kf.stack {
+  flex-direction: column;
+  align-items: center;
+  gap: 1px;
+  padding: var(--sp-1) 0;
+}
+.kf.stack:hover {
+  background: var(--bg-3);
+}
+.kf.stack .kv {
+  font-family: var(--mono);
+  font-size: var(--fs-xs);
+  font-weight: var(--fw-regular);
+  color: var(--text-dim);
+  white-space: nowrap;
+}
+.kf.stack .kl {
+  font-size: var(--fs-xs);
+  color: var(--text-faint);
+}
+.kf.side {
+  align-items: center;
+  gap: 5px;
+  min-width: 96px;
+  padding: var(--sp-1) var(--sp-2) var(--sp-1) var(--sp-1);
+}
+.kf.side:hover {
+  background: var(--bg-4);
+}
+.kf.side .kl {
+  font-size: var(--fs-sm);
+  color: var(--text-faint);
+  text-transform: uppercase;
+  letter-spacing: 0.4px;
+}
+.kf.side .kv {
+  font-family: var(--mono);
+  font-size: var(--fs-md);
+  font-weight: var(--nw);
+}
+
+/* ------------------------------------------------------------------ */
+/* Menus (ui/Menu.tsx). `.menu` drops under the button it follows;     */
+/* `.menu.ctx` sits at a point.                                         */
+.menu {
+  position: absolute;
+  top: 28px;
+  left: 4px;
+  z-index: 10;
+  min-width: 230px;
+  padding: 4px;
+  background: var(--bg-3);
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-xl);
+  box-shadow: var(--shadow-md);
+}
+.menu-head {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 6px 8px 8px;
+  border-bottom: 1px solid var(--line-strong);
+  margin-bottom: 4px;
+}
+.menu-item {
+  display: flex;
+  justify-content: space-between;
+  gap: 24px;
+  width: 100%;
+  padding: 5px 8px;
+  text-align: left;
+  background: transparent;
+  border: 0;
+  border-radius: var(--r-md);
+  cursor: pointer;
+}
+.menu-item:hover:not(:disabled) {
+  background: var(--bg-4);
+}
+.menu-item:disabled {
+  color: var(--text-faint);
+  cursor: default;
+}
+.menu-item kbd {
+  color: var(--text-faint);
+  opacity: 1;
+}
+.menu-sep {
+  border-top: 1px solid var(--line-strong);
+  margin: 4px 0;
+}
+.menu-h {
+  padding: 6px 8px 2px;
+  color: var(--text-faint);
+  font-size: var(--fs-sm);
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+}
+.menu.ctx {
+  position: fixed;
+  z-index: 30;
+  min-width: 190px;
+  max-width: 280px;
+}
+.menu.ctx .menu-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.menu-note {
+  padding: 2px 8px 4px 24px;
+  font-size: var(--fs-md);
+  color: var(--text-faint);
+}
+.menu-item .mil {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.menu-item.tickable .tick {
+  width: 14px;
+  flex: none;
+  color: var(--text-dim);
+}
+.menu-note.warn {
+  color: var(--danger);
+}
+
+/* ------------------------------------------------------------------ */
+/* Buttons (ui/Button.tsx): labelled, toolbar, close and power.         */
+.btn {
+  height: 26px;
+  padding: 0 12px;
+  border-radius: var(--r-lg);
+  border: 1px solid var(--line-strong);
+  background: var(--bg-3);
+  cursor: pointer;
+  font-weight: var(--fw-semi);
+  white-space: nowrap;
+}
+.btn:hover:not(:disabled) {
+  background: var(--bg-4);
+}
+.btn.primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--accent-ink);
+}
+.btn.primary:hover:not(:disabled) {
+  background: var(--accent);
+  filter: brightness(1.08);
+}
+.btn.ghost {
+  background: transparent;
+}
+.btn:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+.btn.small {
+  height: 22px;
+  padding: 0 8px;
+  font-size: var(--fs-md);
+}
+.tb {
+  height: 20px;
+  min-width: 22px;
+  padding: 0 5px;
+  background: transparent;
+  border: 0;
+  border-radius: var(--r-lg);
+  font-size: var(--fs-md);
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  color: var(--text-dim);
+}
+.tb:hover:not(:disabled) {
+  background: var(--bg-4);
+  color: var(--text);
+}
+/* Lit while its thing is on: the Browser, Loop, Mixer and History toggles. */
+.tb.on {
+  background: var(--bg-4);
+  color: var(--text);
+}
+.tb:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+.tb svg {
+  width: 12px;
+  height: 12px;
+}
+/* Hand-drawn icons that don't say how to paint themselves are filled. */
+.tb svg:not([fill]) {
+  fill: currentColor;
+}
+.xbtn {
+  border: 0;
+  background: none;
+  padding: 0;
+  color: var(--text-faint);
+  cursor: pointer;
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+}
+.xbtn:hover {
+  color: var(--text);
+}
+.xbtn.md {
+  width: 22px;
+  height: 20px;
+  border-radius: var(--r-sm);
+}
+.xbtn.md:hover {
+  background: var(--bg-4);
+}
+.xbtn.md svg {
+  width: 13px;
+  height: 13px;
+}
+.xbtn.sm {
+  padding-left: var(--sp-1);
+}
+.xbtn.sm svg {
+  width: 10px;
+  height: 10px;
+}
+.pw {
+  width: 14px;
+  height: 14px;
+  border-radius: var(--r-round);
+  border: 0;
+  background: transparent;
+  padding: 0;
+  cursor: pointer;
+  display: grid;
+  place-items: center;
+  flex: none;
+}
+.pw::before {
+  content: "";
+  width: 7px;
+  height: 7px;
+  border-radius: var(--r-round);
+  background: var(--ok);
+}
+.pw:hover::before {
+  box-shadow: 0 0 0 2px var(--line-dash);
+}
+.pw.off::before {
+  background: var(--line-hover);
+}
+
+/* ------------------------------------------------------------------ */
+/* Dialog (ui/Dialog.tsx). `.dlg .row` and the rest of a body's layout   */
+/* belong to the dialog that uses them.                                 */
+.scrim {
+  position: fixed;
+  inset: 0;
+  z-index: 50;
+  background: var(--scrim);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.dlg {
+  width: 540px;
+  max-width: calc(100vw - 32px);
+  background: var(--bg-1);
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-2xl);
+  box-shadow: var(--shadow-xl);
+  overflow: hidden;
+}
+.dlg.small {
+  width: 440px;
+}
+.dlg header {
+  padding: 14px 18px 4px;
+  font-size: var(--fs-xl);
+  font-weight: var(--fw-semi);
+}
+.dlg .bd {
+  padding: 6px 18px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.dlg footer {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 12px 18px;
+  border-top: 1px solid var(--line);
+  background: var(--bg-0);
+}

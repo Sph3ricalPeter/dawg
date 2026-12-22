@@ -1,9 +1,12 @@
-import { useEffect, useRef, useState } from "react";
+import { useRef, useState } from "react";
 import { MASTER } from "@/lib/api";
 import { PANELS, PRESETS, type PresetName } from "@/lib/layout";
 import { useBrowser } from "@/stores/browser-store";
 import { useLayout } from "@/stores/layout-store";
 import { useSession } from "@/stores/session-store";
+import { ToolButton } from "@/ui/Button";
+import { Menu, MenuItem, MenuLabel, MenuSep } from "@/ui/Menu";
+import { useDismiss } from "@/ui/dismiss";
 
 /** The title bar's Panels dropdown: a show/hide toggle for every panel of
  * the dock, and the layout presets. Toggles leave the menu open so several
@@ -19,18 +22,8 @@ export function PanelsMenu() {
   const preset = useLayout((s) => s.preset);
   const [open, setOpen] = useState(false);
   const ref = useRef<HTMLDivElement>(null);
-  useEffect(() => {
-    if (!open) return;
-    const close = (e: MouseEvent | KeyboardEvent) => {
-      if (e instanceof KeyboardEvent ? e.key === "Escape" : !ref.current?.contains(e.target as Node)) setOpen(false);
-    };
-    window.addEventListener("mousedown", close);
-    window.addEventListener("keydown", close);
-    return () => {
-      window.removeEventListener("mousedown", close);
-      window.removeEventListener("keydown", close);
-    };
-  }, [open]);
+  const close = () => setOpen(false);
+  useDismiss(open, ref, close);
 
   const toggleChain = () => {
     const s = useSession.getState();
@@ -41,9 +34,9 @@ export function PanelsMenu() {
     else s.selectChannel(MASTER, true);
   };
 
-  const toggles: { id: keyof typeof PANELS; on: boolean; run?: () => void; keys?: string; disabled?: boolean; note?: string }[] = [
+  const toggles: { id: keyof typeof PANELS; on: boolean; run: () => void; keys?: string; disabled?: boolean; note?: string }[] = [
     { id: "browser", on: browserOpen, run: () => useBrowser.getState().toggle(), keys: "Ctrl+Alt+B" },
-    { id: "timeline", on: true, disabled: true, note: "always shown" },
+    { id: "timeline", on: true, run: () => undefined, disabled: true, note: "always shown" },
     { id: "mixer", on: mixerOpen, run: () => useSession.getState().toggleMixer(), keys: "F9", disabled: !session },
     { id: "chain", on: chainOpen, run: toggleChain, disabled: !session },
   ];
@@ -51,60 +44,50 @@ export function PanelsMenu() {
 
   return (
     <div className="tg pnwrap" ref={ref}>
-      <button
-        className={`tb hb${open ? " on" : ""}`}
+      <ToolButton
+        className="hb"
+        on={open}
+        icon="panels"
         aria-label="Panels"
         aria-haspopup="menu"
         aria-expanded={open}
         data-tip={`Panels${shown.length ? ` · ${shown.join(", ")} shown` : ""}`}
         onClick={() => setOpen(!open)}
       >
-        <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.4">
-          <rect x="2" y="2.5" width="12" height="11" rx="1" />
-          <path d="M6 2.5v11M6 9h8" />
-        </svg>
         <span className="car">▾</span>
-      </button>
+      </ToolButton>
       {open && (
-        <div className="menu pnmenu" role="menu">
-          <div className="menu-h">Show panels</div>
+        <Menu className="pnmenu">
+          <MenuLabel>Show panels</MenuLabel>
           {toggles.map((t) => (
-            <button
+            <MenuItem
               key={t.id}
-              className={`menu-item check${t.on ? " on" : ""}`}
-              role="menuitemcheckbox"
-              aria-checked={t.on}
+              label={
+                <>
+                  {PANELS[t.id].title}
+                  {t.note && <span className="pnnote"> · {t.note}</span>}
+                </>
+              }
+              checked={t.on}
+              keys={t.keys}
               disabled={t.disabled}
-              onClick={t.run}
-            >
-              <span>
-                <i className="tick">{t.on ? "✓" : ""}</i>
-                {PANELS[t.id].title}
-                {t.note && <span className="pnnote"> · {t.note}</span>}
-              </span>
-              {t.keys && <kbd>{t.keys}</kbd>}
-            </button>
+              keep
+              run={t.run}
+            />
           ))}
-          <div className="menu-sep" />
-          <div className="menu-h">Layout</div>
+          <MenuSep />
+          <MenuLabel>Layout</MenuLabel>
           {(Object.keys(PRESETS) as PresetName[]).map((k) => (
-            <button
+            <MenuItem
               key={k}
-              className={`menu-item check${preset === k ? " on" : ""}`}
-              role="menuitemradio"
-              aria-checked={preset === k}
-              onClick={() => {
-                useLayout.getState().applyPreset(k);
-                setOpen(false);
-              }}
-            >
-              <span>
-                <i className="tick">{preset === k ? "✓" : ""}</i>
-                {PRESETS[k].label}
-              </span>
-            </button>
+              label={PRESETS[k].label}
+              checked={preset === k}
+              radio
+              close={close}
+              run={() => useLayout.getState().applyPreset(k)}
+            />
           ))}
-        </div>
+        </Menu>
       )}
     </div>
   );

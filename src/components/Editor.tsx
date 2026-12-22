@@ -3,20 +3,24 @@ import type { TrackState } from "@/lib/api";
 import { addFilesDialog } from "@/lib/actions";
 import { startDrag } from "@/lib/drag";
 import { clamp, fmtTime } from "@/lib/format";
-import { METER_FALL_DB, meterStep, onFrame, toDb } from "@/lib/frame-loop";
 import { knobControl } from "@/lib/knob";
 import { gridOf, scrollSpan, snapStep, timelineLimit, useSession, useTracks } from "@/stores/session-store";
 import { COLORS, rulerStep, trackColor, useWheel } from "@/lib/timeline";
 import { ease } from "@/lib/smooth-view";
 import { touched, tracksScroll } from "@/lib/view-memory";
 import { BEATS_PER_BAR, barStep, beatFrames, snapTo } from "@/lib/grid";
-import { Knob } from "./Knob";
-import { Volume } from "./Volume";
+import { Knob } from "@/ui/Knob";
+import { MenuItem, MenuSep, PopMenu } from "@/ui/Menu";
+import { LevelMeter } from "@/ui/Meter";
+import { HEADER_LAW } from "@/ui/meter-law";
+import { onFrame } from "@/lib/frame-loop";
+import { Volume } from "@/ui/Volume";
 import { Lane } from "./Lane";
 import { PanelHead } from "./Dock";
 import { LabelIcon } from "./BrowserLabels";
 import { CATEGORIES, categoryById } from "@/lib/categories";
 import { Playhead } from "./Playhead";
+import { Button } from "@/ui/Button";
 
 
 function Ruler() {
@@ -159,47 +163,17 @@ function fmtRate(rate: number): string {
   return `${Number.isInteger(khz) ? khz : khz.toFixed(1)} kHz`;
 }
 
+/** The track's stereo level meter, live while playing. */
+function TrackMeter({ index }: { index: number }) {
+  const playing = useSession((s) => s.playing);
+  return <LevelMeter className="tm" vertical law={HEADER_LAW} live={playing} read={() => useSession.getState().levels[index]} />;
+}
+
 function fmtPan(p: number): string {
   const v = Math.round(p * 100);
   return v === 0 ? "C" : v < 0 ? `L${v * -1}` : `R${v}`;
 }
 
-/** Meter height for a level in dB: -60 dBFS at the bottom, 0 dBFS where
- * the red starts (15 of 16 px), anything over fills it. */
-function meterPct(db: number): number {
-  return db >= 0 ? 100 : Math.max(0, ((db + 60) / 60) * (15 / 16) * 100);
-}
-
-/** The track's stereo level meter, live while playing, drawn every frame
- * from the latest peaks so it rises and falls smoothly. */
-function Meter({ index }: { index: number }) {
-  const ref = useRef<HTMLSpanElement>(null);
-  const playing = useSession((s) => s.playing);
-  useEffect(() => {
-    const bars = [...(ref.current?.querySelectorAll("b") ?? [])];
-    const shown = [-120, -120];
-    const draw = () => bars.forEach((b, i) => (b.style.height = `${meterPct(shown[i])}%`));
-    if (!playing) {
-      draw();
-      return;
-    }
-    return onFrame((_, dt) => {
-      const level = useSession.getState().levels[index];
-      for (let i = 0; i < 2; i++) shown[i] = meterStep(shown[i], toDb(level?.[i] ?? 0), dt, METER_FALL_DB);
-      draw();
-    });
-  }, [playing, index]);
-  return (
-    <span className="tm" ref={ref}>
-      <i>
-        <b />
-      </i>
-      <i>
-        <b />
-      </i>
-    </span>
-  );
-}
 
 interface MenuAt {
   x: number;
@@ -218,18 +192,6 @@ function TrackMenu({
   onRename: () => void;
   onClose: () => void;
 }) {
-  const ref = useRef<HTMLDivElement>(null);
-  useEffect(() => {
-    const close = (e: MouseEvent | KeyboardEvent) => {
-      if (e instanceof KeyboardEvent ? e.key === "Escape" : !ref.current?.contains(e.target as Node)) onClose();
-    };
-    window.addEventListener("mousedown", close);
-    window.addEventListener("keydown", close);
-    return () => {
-      window.removeEventListener("mousedown", close);
-      window.removeEventListener("keydown", close);
-    };
-  }, [onClose]);
   const store = useSession.getState;
   // Moves past the next track with a lane, skipping mixer-only channels.
   const neighbour = (by: -1 | 1) => {
@@ -243,26 +205,13 @@ function TrackMenu({
     if (n) void store().apply({ type: "move_track", track: track.id, index: all.indexOf(n) });
   };
   const item = (label: string, keys: string, run: () => void, disabled = false) => (
-    <button
-      className="menu-item"
-      role="menuitem"
-      disabled={disabled}
-      onClick={() => {
-        onClose();
-        run();
-      }}
-    >
-      {label}
-      {keys && <kbd>{keys}</kbd>}
-    </button>
+    <MenuItem label={label} keys={keys} run={run} close={onClose} disabled={disabled} />
   );
+
   return (
-    <div className="menu ctx" role="menu" ref={ref} style={{ left: at.x, top: at.y }}>
-      <div className="menu-head">
-        <b>{track.name || "Track"}</b>
-      </div>
+    <PopMenu at={at} title={track.name || "Track"} onClose={onClose}>
       {item("Rename…", "Dbl-click", onRename)}
-      <div className="menu-sep" />
+      <MenuSep />
       <div className="cats" role="group" aria-label="Track category">
         {CATEGORIES.map((k) => (
           <button
@@ -293,12 +242,12 @@ function TrackMenu({
           />
         ))}
       </div>
-      <div className="menu-sep" />
+      <MenuSep />
       {item("Show its chain", "", () => store().selectChannel(track.id, true))}
-      <div className="menu-sep" />
+      <MenuSep />
       {item("Move up", "Alt+↑", () => moveTo(-1), !neighbour(-1))}
       {item("Move down", "Alt+↓", () => moveTo(1), !neighbour(1))}
-      <div className="menu-sep" />
+      <MenuSep />
       {item("Add track", "Ctrl+Shift+T", () => void store().addTrack())}
       {item("Delete track", "", () => {
         void store()
@@ -310,11 +259,11 @@ function TrackMenu({
               });
           });
       })}
-    </div>
+    </PopMenu>
   );
 }
 
-function TrackHeader({
+export function TrackHeader({
   track,
   index,
   onResize,
@@ -417,7 +366,7 @@ function TrackHeader({
             hint="Track volume"
             onDrag={(gain_db, done) => mix({ gain_db }, done)}
             onSet={(gain_db) => setMix({ gain_db })}
-            before={<Meter index={index} />}
+            before={<TrackMeter index={index} />}
           />
           <div
             className="pan"
@@ -660,16 +609,16 @@ export function Editor() {
               <span>or drop onto a track to add it there</span>
             </div>
             <div className="addsep" />
-            <button
-              className="btn addbtn"
+            <Button
+              className="addbtn"
               onClick={() => void addFilesDialog()}
               data-hint="Add WAV or MP3 files, each on a new track at the playhead (Ctrl+Shift+O)"
             >
               + Add files… <kbd>Ctrl+Shift+O</kbd>
-            </button>
-            <button className="btn ghost addbtn" onClick={() => void useSession.getState().addTrack()} data-hint="Add an empty track">
+            </Button>
+            <Button variant="ghost" className="addbtn" onClick={() => void useSession.getState().addTrack()} data-hint="Add an empty track">
               + Track
-            </button>
+            </Button>
           </div>
         </div>
       </div>

@@ -18,14 +18,15 @@ import {
 } from "@/lib/mixer";
 import type { MenuAt } from "@/lib/popup";
 import { useSession, useTracks } from "@/stores/session-store";
-import { Knob } from "./Knob";
-import { MenuItem, PopMenu } from "./PopMenu";
-import { VOL_MIN } from "./Volume";
+import { Knob } from "@/ui/Knob";
+import { KNOB } from "@/ui/tokens";
+import { MenuItem, MenuNote, MenuSep, PopMenu } from "@/ui/Menu";
+import { VOL_MIN } from "@/ui/Volume";
 
 const store = useSession.getState;
 
 /** A send level knob: −∞ at the bottom, 0 dB at 75%, +6 dB at the top. */
-export function SendKnob({ from, to, db, size = 16 }: { from: number; to: number; db: number; size?: number }) {
+export function SendKnob({ from, to, db, size = KNOB.sm }: { from: number; to: number; db: number; size?: number }) {
   const ctl = knobControl(
     db <= MIN_GAIN_DB ? VOL_MIN : db,
     { rate: 0.25, min: VOL_MIN, max: SEND_MAX_DB, step: 1, res: 0.1, detent: 0.3 },
@@ -86,7 +87,7 @@ export function SendMenu({ from, at, onClose }: { from: number; at: MenuAt; onCl
             </div>
           );
         })}
-      {me.sends.length === 0 && <div className="menu-note warn">No output: this channel is silent</div>}
+      {me.sends.length === 0 && <MenuNote warn>No output: this channel is silent</MenuNote>}
     </PopMenu>
   );
 }
@@ -101,7 +102,7 @@ export function SidechainMenu({ device, channel, at, onClose }: { device: Device
   return (
     <PopMenu at={at} onClose={onClose} title="Sidechain: listen to" className="scmenu">
       <MenuItem close={onClose} checked={device.sidechain == null} label="Off (its own input)" run={() => set(null)} />
-      <div className="menu-sep" />
+      <MenuSep />
       {tracks
         .filter((t) => t.id !== channel)
         .map((t) => {
@@ -140,7 +141,7 @@ export function AddDeviceMenu({ channel, index, at, onClose }: { channel: number
       {DEVICE_KINDS.map((k) => (
         <MenuItem key={k} close={onClose} disabled={full} hint={DEVICE_HINTS[k]} label={DEVICE_NAMES[k]} run={() => add(k)} />
       ))}
-      {full && <div className="menu-note">A chain holds {MAX_DEVICES} devices</div>}
+      {full && <MenuNote>A chain holds {MAX_DEVICES} devices</MenuNote>}
     </PopMenu>
   );
 }
@@ -164,7 +165,7 @@ export function DeviceMenu({ device, channel, at, onClose }: { device: DeviceSta
         disabled={chain.length >= MAX_DEVICES}
         run={() => void store().apply({ type: "copy_device", device: device.id, channel, index: i + 1 })}
       />
-      <div className="menu-sep" />
+      <MenuSep />
       <MenuItem close={onClose} label="Delete" keys="Del" run={() => void store().apply({ type: "remove_device", device: device.id })} />
     </PopMenu>
   );

@@ -59,8 +59,12 @@ Plan and spec: the "dawg: design" Claude Doc. UI reference: the design mockup
   file association).
 - `integrations/unity`: Unity package (git URL install) that opens audio clips in dawg on
   double-click.
-- `src`: React + TypeScript UI (Vite). Plain CSS with the mockup's tokens in
-  `src/styles.css`; zustand stores in `src/stores`. App-wide UI settings (the
+- `src`: React + TypeScript UI (Vite). Plain CSS: design tokens (colours,
+  type scale, radii, gaps, shadows) in `src/tokens.css`, never literals in
+  `src/styles.css` or components; canvas code reads them with `token()` /
+  `alpha()` from `src/ui/tokens.ts`, and colours that are data (the clip
+  palette, label colours) live in `src/ui/palette.ts`. Zustand stores in
+  `src/stores`. App-wide UI settings (the
   panel layout, Browser folders and pins, units, snap, loop, envelope edit,
   History and export choices) go through `lib/settings.ts`, saved to `settings.json` in the app's
   data folder (`src-tauri/src/settings.rs`), not localStorage; per-project
@@ -75,15 +79,25 @@ Plan and spec: the "dawg: design" Claude Doc. UI reference: the design mockup
   `components/Dock.tsx` renders it). Each panel renders once, through a
   portal, into a host element that moves between slots, so docking never
   remounts it; give a new panel a `PanelHead` and an entry in `PANELS`.
-  Volume: `components/Volume.tsx` is the one volume control (knob, value
-  with dB, meter) for the master and every track; use it for any new one
-  (the mixer's fader is the one other, from the mixer design).
+  Design system: `src/ui` holds the shared components the screens are
+  built from: `Knob` and `KnobField` (a knob with its value and name),
+  `Volume` (the one volume control, knob, dB and meter, for the master,
+  every track and the mixer's strips), `LevelMeter` and `meter-law.ts`
+  (every meter's scale, colours and canvas drawing), `Menu`/`PopMenu`/
+  `MenuItem`/`MenuLabel`/`MenuSep`/`MenuNote`, `useDismiss` (outside click
+  and Escape), `Dialog`, `Button`/`ToolButton`/`CloseButton`/`PowerButton`
+  and `Icon` (named icons). Their CSS is `src/ui/ui.css`. Build new UI from
+  these and add a variant here rather than restyling one on a screen; a
+  new shared component goes in `src/ui`, `ui.css` and the gallery
+  (`npm run dev`, then `/gallery.html`; dev only, not shipped). The rules
+  are in `design/design-system.md` in the project files.
   Mixer and chain: `components/ChainPanel.tsx` (the selected channel's
   device cards; bodies in `Devices.tsx`), `components/MixerPanel.tsx`
   (strips, route row, cables, meters drawn on one canvas),
   `RouteMenus.tsx` (sends, sidechain, add device), `lib/mixer.ts` (channel
   numbers, loop checks as the engine's), `lib/chain-edit.ts` (edits as
-  drafts while dragging), `stores/mixer-store.ts` (mixer options). Knob
+  drafts while dragging). The mixer is one fixed design (narrow strips,
+  compact volume, cables always shown): don't add layout options. Knob
   colours mean a concern: `--k-vol` level, `--k-pan` stereo, `--k-time`
   time and shape. No AI-specific UI in either panel.
   Tabs: `components/Tabs.tsx` is the row in the title bar; the session
