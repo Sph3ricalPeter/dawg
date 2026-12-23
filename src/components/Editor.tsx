@@ -24,6 +24,7 @@ import { LabelIcon } from "./BrowserLabels";
 import { CATEGORIES, categoryById } from "@/lib/categories";
 import { Playhead } from "./Playhead";
 import { Button } from "@/ui/Button";
+import { Icon } from "@/ui/Icon";
 
 
 function Ruler() {
@@ -265,7 +266,10 @@ function TrackMenu({
       {item("Move up", "Alt+↑", () => moveTo(-1), !neighbour(-1))}
       {item("Move down", "Alt+↓", () => moveTo(1), !neighbour(1))}
       <MenuSep />
-      {item("Add automation lane", "", () => void store().apply({ type: "add_automation_lane", under: track.id }))}
+      {item("Add automation lane", "", () => {
+        store().foldLanes(track.id, false);
+        void store().apply({ type: "add_automation_lane", under: track.id });
+      })}
       {item("Add track", "Ctrl+Shift+T", () => void store().addTrack())}
       {item("Delete track", "", () => {
         void store()
@@ -284,11 +288,14 @@ function TrackMenu({
 export function TrackHeader({
   track,
   index,
+  lanes = 0,
   onResize,
   onReorder,
 }: {
   track: TrackState;
   index: number;
+  /** How many automation lanes are under it. */
+  lanes?: number;
   onResize: (e: React.PointerEvent) => void;
   /** A press on the header outside its controls, which drags the track
    * up or down to reorder. */
@@ -298,6 +305,7 @@ export function TrackHeader({
   const [renaming, setRenaming] = useState(false);
   const [menu, setMenu] = useState<MenuAt | null>(null);
   const selected = useSession((s) => s.channel === track.id);
+  const folded = useSession((s) => s.folded.includes(track.id));
   const category = categoryById(track.category);
   const volAuto = useVolumeAutomation(track.id, track.gainDb);
   const panAuto = usePanAutomation(track.id, track.pan);
@@ -375,6 +383,22 @@ export function TrackHeader({
               {category && <LabelIcon icon={category.icon} />}
               {track.name || `Track ${index + 1}`}
             </span>
+          )}
+          {lanes > 0 && (
+            <button
+              className={`fold${folded ? " on" : ""}`}
+              onClick={() => store().foldLanes(track.id, !folded)}
+              aria-expanded={!folded}
+              aria-label={folded ? "Show automation lanes" : "Fold automation lanes"}
+              data-hint={
+                folded
+                  ? `${lanes} automation lane${lanes === 1 ? "" : "s"} folded away, still playing · click to show`
+                  : "Fold this track's automation lanes away (they keep playing)"
+              }
+            >
+              {folded && lanes}
+              <Icon name="fold" />
+            </button>
           )}
         </div>
         <div className="tcl">
@@ -518,6 +542,8 @@ function dragLane(e: React.PointerEvent, el: HTMLElement, lane: AutoLaneState, u
       line.remove();
       row?.classList.remove("moving");
       if (!moved || (to === under && last)) return;
+      // It goes where it can be seen.
+      if (to !== null) useSession.getState().foldLanes(to, false);
       void useSession.getState().apply({ type: "move_automation_lane", lane: lane.id, ...(to === null ? {} : { under: to }) });
     },
   });
@@ -550,6 +576,8 @@ export function Editor() {
   const lanes = useLanes();
   // The lanes whose track isn't shown sit at the bottom.
   const anchor = (l: AutoLaneState) => (tracks.some((t) => t.id === l.under) ? l.under : null);
+  const lanesUnder = (id: number) => lanes.filter((l) => anchor(l) === id).length;
+  const folded = useSession((s) => s.folded);
   const minOf = (id: number) => (lanes.some((l) => l.id === id) ? AUTO_MIN_H : TRACK_MIN_H);
   const ref = useRef<HTMLDivElement>(null);
   // In the store, so they're remembered with the file's view.
@@ -594,7 +622,8 @@ export function Editor() {
         if (done) z.s = z.to;
         const next: Record<number, number> = {};
         for (const id in z.base) next[id] = clamp(z.base[id] * z.s, minOf(Number(id)), TRACK_MAX_H);
-        setHeights(next);
+        // Folded lanes aren't on show to zoom, and keep theirs.
+        setHeights((h) => ({ ...h, ...next }));
         if (done) {
           z.stop();
           vz.current = null;
@@ -709,10 +738,10 @@ export function Editor() {
               data-row={t.id}
               style={heights[t.id] ? { height: heights[t.id] } : undefined}
             >
-              <TrackHeader track={t} index={channels.indexOf(t)} onResize={(e) => resize(e, t.id)} onReorder={(e) => reorder(e, t.id)} />
+              <TrackHeader track={t} index={channels.indexOf(t)} lanes={lanesUnder(t.id)} onResize={(e) => resize(e, t.id)} onReorder={(e) => reorder(e, t.id)} />
               <Lane track={t} index={channels.indexOf(t)} />
             </div>
-            {laneRows(t.id)}
+            {!folded.includes(t.id) && laneRows(t.id)}
           </div>
         ))}
         {lanes.some((l) => anchor(l) === null) && <div className="tgroup bottom">{laneRows(null)}</div>}

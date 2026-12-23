@@ -2267,6 +2267,36 @@ body.rsizing * {
   vertical-align: -1px;
 }
 
+/* Folds a track's automation lanes away; folded, it counts them. */
+.th .fold {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: var(--sp-1);
+  height: 16px;
+  padding: 0 var(--sp-1);
+  border: 0;
+  border-radius: var(--r-sm);
+  background: none;
+  color: var(--text-dim);
+  font: var(--nw) var(--fs-xs) var(--mono);
+  cursor: pointer;
+}
+.th .fold svg {
+  width: 10px;
+  height: 10px;
+}
+.th .fold:hover {
+  background: var(--bg-4);
+  color: var(--text);
+}
+.th .fold.on {
+  color: var(--auto);
+}
+.th .fold.on svg {
+  transform: rotate(-90deg);
+}
+
 /* track colour swatches in the track menu */
 .swatches {
   display: flex;

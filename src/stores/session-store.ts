@@ -136,6 +136,11 @@ interface SessionStore {
   /** Heights the user set, by track or automation lane id; the rest use the
    * default. */
   heights: Record<number, number>;
+  /** The tracks whose automation lanes are folded away: hidden here, still
+   * playing. Part of the view, not the project. */
+  folded: number[];
+  /** Folds a track's automation lanes away or shows them. */
+  foldLanes: (track: number, fold: boolean) => void;
   setHeights: (h: Record<number, number> | ((h: Record<number, number>) => Record<number, number>)) => void;
   playhead: number;
   /** Where Stop returns to. */
@@ -333,6 +338,13 @@ export function allAutos(s: SessionState): { lane: AutoLaneState; clip: AutoClip
   return s.automationLanes.flatMap((lane) => lane.clips.map((clip) => ({ lane, clip })));
 }
 
+/** The automation lanes that aren't on the timeline, because the track
+ * they're under has them folded away. */
+export function foldedLanes(s: SessionState, folded: number[]): AutoLaneState[] {
+  const by = new Set(s.tracks.filter((t) => t.lane && folded.includes(t.id)).map((t) => t.id));
+  return by.size ? s.automationLanes.filter((l) => l.under != null && by.has(l.under)) : [];
+}
+
 export function findAuto(s: SessionState, id: number): { lane: AutoLaneState; clip: AutoClipState } | null {
   return allAutos(s).find((c) => c.clip.id === id) ?? null;
 }
@@ -525,6 +537,20 @@ export const useSession = create<SessionStore>((set, get) => ({
   width: 800,
   heights: {},
   setHeights: (h) => set({ heights: typeof h === "function" ? h(get().heights) : h }),
+  folded: [],
+  foldLanes: (track, fold) => {
+    const st = get();
+    if (st.folded.includes(track) === fold) return;
+    const folded = fold ? [...st.folded, track] : st.folded.filter((id) => id !== track);
+    // What goes out of sight isn't left selected, for Del to delete.
+    const hidden = new Set(st.session ? foldedLanes(st.session, folded).flatMap((l) => l.clips.map((c) => c.id)) : []);
+    set({
+      folded,
+      selected: st.selected.filter((id) => !hidden.has(id)),
+      autoPoint: st.autoPoint && hidden.has(st.autoPoint.clip) ? null : st.autoPoint,
+      clipPanel: st.clipPanel && hidden.has(st.clipPanel.clip) ? null : st.clipPanel,
+    });
+  },
   playhead: 0,
   startPoint: 0,
   playing: false,
@@ -1107,6 +1133,7 @@ interface Memo {
   range: Range | null;
   selected: number[];
   heights: Record<number, number>;
+  folded: number[];
   scrollTop: number;
   channel: number | null;
   fileRev: number;
@@ -1124,6 +1151,7 @@ function show(f: Front, recovered = false) {
       range: st.range,
       selected: st.selected,
       heights: st.heights,
+      folded: st.folded,
       scrollTop: tracksScroll.top,
       channel: st.channel,
       fileRev: st.fileRev,
@@ -1168,6 +1196,7 @@ function show(f: Front, recovered = false) {
     startPoint: m.playhead,
     selected: m.selected.filter((id) => ids.has(id)),
     heights: m.heights,
+    folded: m.folded,
     channel: m.channel,
     fileRev: m.fileRev,
   });
@@ -1189,6 +1218,7 @@ function readView(): Omit<SavedView, "at"> {
     playhead: st.startPoint,
     range: st.range,
     heights: st.heights,
+    folded: st.folded,
   };
 }
 
@@ -1220,6 +1250,7 @@ function start(s: SessionState, recovered = false) {
     playhead,
     startPoint: playhead,
     heights,
+    folded: v?.folded.filter((id) => ids.has(id)) ?? [],
     fileRev: ++revSeq,
   });
   if (v) {
@@ -1231,7 +1262,7 @@ function start(s: SessionState, recovered = false) {
 }
 
 // Remembers the view as it changes: zoom, scroll, the playhead where it was
-// put, the range and track heights. A save after "Save as" moves to the
+// put, the range, track heights and folded lanes. A save after "Save as" moves to the
 // project's own key.
 useSession.subscribe((st, prev) => {
   if (!st.session) return;
@@ -1241,6 +1272,7 @@ useSession.subscribe((st, prev) => {
     st.startPoint !== prev.startPoint ||
     st.range !== prev.range ||
     st.heights !== prev.heights ||
+    st.folded !== prev.folded ||
     st.session.project !== prev.session?.project
   ) {
     touched();

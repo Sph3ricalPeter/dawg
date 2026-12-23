@@ -85,7 +85,7 @@ Plan and spec: the "dawg: design" Claude Doc. UI reference: the design mockup
   data folder (`src-tauri/src/settings.rs`), not localStorage; per-project
   state belongs in the project file. The window-state plugin keeps the
   window's size and position. How each file was last shown (zoom, scroll,
-  track heights, playhead, range) is `lib/view-memory.ts`, saved per file
+  track heights, folded automation lanes, playhead, range) is `lib/view-memory.ts`, saved per file
   path to `views.json` beside the settings; session tabs keep one `SavedView`
   per tab.
   Panels: the Browser, Timeline, Mixer and Chain dock and float (`lib/layout.ts` is

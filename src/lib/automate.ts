@@ -12,11 +12,13 @@ const store = useSession.getState;
 /** Shortest clip Automate makes without a range, bars. */
 const MIN_BARS = 4;
 
-/** Selects an automation clip and scrolls the timeline to it. */
+/** Selects an automation clip and scrolls the timeline to it, unfolding its
+ * track's lanes if they're folded away. */
 function reveal(id: number) {
   const st = store();
   const found = st.session && allAutos(st.session).find((c) => c.clip.id === id);
   if (!found) return;
+  if (found.lane.under != null) st.foldLanes(found.lane.under, false);
   st.setSelected([id]);
   const { view, width } = st;
   const { start, length } = found.clip;

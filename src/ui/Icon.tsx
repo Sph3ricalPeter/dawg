@@ -66,6 +66,8 @@ const ICONS = {
   close: route(<path d="M5 5l6 6M11 5l-6 6" />, 1.8),
   connect: route(<path d="M4 9.5 8 5.5l4 4" />),
   source: route(<path d="M4.5 6.5 8 10l3.5-3.5" />),
+  /* Open; its button turns it to point right when what it opens is folded. */
+  fold: fill("M4 5.5h8L8 11z"),
   "no-loop": route(
     <>
       <path d="M4 9.5 8 5.5l4 4" />

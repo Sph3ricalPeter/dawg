@@ -2,8 +2,8 @@ import { invoke, isTauri } from "@tauri-apps/api/core";
 
 /**
  * How each file was last shown, so reopening it comes back as it was left:
- * the timeline's zoom and scroll, the tracks' scroll and heights, the
- * playhead and the ruler range.
+ * the timeline's zoom and scroll, the tracks' scroll and heights, whose
+ * automation lanes are folded away, the playhead and the ruler range.
  *
  * Kept per file, keyed by its path (the project's `.dawg`, or the audio file
  * of a scratch session), in `views.json` in the app's data folder
@@ -29,6 +29,8 @@ export interface SavedView {
   range: { a: number; b: number } | null;
   /** Track heights the user set, by track id. */
   heights: Record<number, number>;
+  /** The tracks whose automation lanes are folded away, by id. */
+  folded: number[];
   /** When it was saved, ms since the Unix epoch: the oldest go first. */
   at: number;
 }
@@ -81,6 +83,7 @@ export function recall(key: string): SavedView | null {
     playhead: ok(v.playhead) ? Math.max(0, v.playhead) : 0,
     range,
     heights,
+    folded: Array.isArray(v.folded) ? v.folded.filter(ok) : [],
     at: ok(v.at) ? v.at : 0,
   };
 }

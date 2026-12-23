@@ -38,7 +38,7 @@ const COLOUR_GROUPS: [string, RegExp][] = [
   ["Curves", /^--(auto|env)/],
   ["AI", /^--ai/],
 ];
-const ICONS: IconName[] = ["browser", "play", "stop", "loop", "mixer", "history", "undo", "redo", "export", "connect", "source", "no-loop", "to-auto", "close", "minimize", "maximize", "win-close"];
+const ICONS: IconName[] = ["browser", "play", "stop", "loop", "mixer", "history", "undo", "redo", "export", "connect", "source", "fold", "no-loop", "to-auto", "close", "minimize", "maximize", "win-close"];
 
 /** A fake stereo signal for the meters: two slow, offset swells. */
 function useSignal() {
