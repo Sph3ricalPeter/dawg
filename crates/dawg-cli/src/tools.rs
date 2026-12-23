@@ -515,7 +515,7 @@ frames are at the session's rate; dB values are numbers.
 - move_clip {clip, track, start}
 - set_clip_gain {clip, gain_db} (-96..24)
 - set_clip_fades {clip, fade_in, fade_out, curve_in?, curve_out?} (frames; curves \"linear\"|\"exp\"|\"s\")
-- set_envelope {clip, points: [{at, gain}]} (at: source frame, gain: linear 0..1.25)
+- set_envelope {clip, points: [{at, gain, shape?, tension?, steps?, mirrored?}]} (replaces the clip's volume envelope; [] is flat. at: source frame, gain: linear 0..1.25. The rest shape the way to the next point, a straight line when left out: shape \"curve\" (tension -1..1 bends it, above 0 a slow start) | \"s\" (tension: gentle to hard) | \"hold\" (stays, then jumps at the next point) | \"stairs\" (steps 2..32); mirrored: a hold or stairs that jumps at the start of each step, as reverse_clip leaves them)
 - reverse_clip {clip, reversed}
 - stretch_clip {clip, stretch, start?} (timeline frames per source frame, 0.25..4, keeps pitch)
 - set_clip_pitch {clip, semitones} (-24..24, keeps length)

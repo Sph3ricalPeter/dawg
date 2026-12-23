@@ -18,6 +18,7 @@ use std::sync::Arc;
 
 use serde::Serialize;
 
+use crate::automation::jump_frames;
 use crate::model::{Clip, Source};
 
 const WAVE_FORMAT_PCM: u16 = 1;
@@ -368,9 +369,10 @@ impl WavFile {
         let mut dither = Tpdf::new(0x5EED_DA06);
         let dithered = !fmt.float && fmt.bits <= 16;
 
+        let jump = jump_frames(fmt.sample_rate);
         for i in 0..clip.len {
             let f = (clip.offset + i) as usize;
-            let g = clip.gain_at(i);
+            let g = clip.gain_at(i, jump);
             if g == 1.0 {
                 out.extend_from_slice(&src[f * ba..(f + 1) * ba]);
                 continue;

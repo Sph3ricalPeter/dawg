@@ -23,7 +23,7 @@ use std::sync::{Arc, OnceLock};
 
 use serde::{Deserialize, Serialize};
 
-use crate::automation::{self, AutoClip, Override, Target};
+use crate::automation::{self, jump_frames, AutoClip, Override, Target};
 use crate::command::{fit_fades, gain_to_db, Command, CommandError};
 use crate::device::{Device, DeviceEntry, MAX_DEVICES};
 use crate::file::{AudioFile, Codec, FileError};
@@ -635,7 +635,7 @@ impl Session {
                             c.id, c.source
                         ))
                     })?;
-                let mut envelope = c.envelope.clone();
+                let mut envelope: Vec<EnvPoint> = c.envelope.iter().map(|p| p.tidy()).collect();
                 envelope.sort_by_key(|p| p.at);
                 let mut clip = Clip {
                     id: c.id,
@@ -1532,8 +1532,9 @@ impl Session {
         let ch = c.source.channels() as usize;
         let s = c.source.samples();
         let mut peak = 0f64;
+        let jump = jump_frames(self.project().sample_rate);
         for i in 0..c.len {
-            let g = c.gain_at(i).abs();
+            let g = c.gain_at(i, jump).abs();
             if g == 0.0 {
                 continue;
             }
@@ -2312,8 +2313,16 @@ mod tests {
                     Command::SetEnvelope {
                         clip: CLIP,
                         points: vec![
-                            EnvPoint { at: 150, gain: 1.0 },
-                            EnvPoint { at: 500, gain: 0.3 },
+                            EnvPoint {
+                                shape: crate::AutoShape::Stairs,
+                                steps: 6,
+                                mirrored: true,
+                                ..EnvPoint::new(150, 1.0)
+                            },
+                            EnvPoint {
+                                tension: -0.4,
+                                ..EnvPoint::new(500, 0.3)
+                            },
                         ],
                     },
                 ],

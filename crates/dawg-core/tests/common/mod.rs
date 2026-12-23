@@ -151,15 +151,9 @@ pub fn scenes() -> Vec<Scene> {
                             offset: 200,
                             len: 3600,
                             envelope: Arc::new([
-                                EnvPoint { at: 400, gain: 0.0 },
-                                EnvPoint {
-                                    at: 1600,
-                                    gain: 1.25,
-                                },
-                                EnvPoint {
-                                    at: 3000,
-                                    gain: 0.5,
-                                },
+                                EnvPoint::new(400, 0.0),
+                                EnvPoint::new(1600, 1.25),
+                                EnvPoint::new(3000, 0.5),
                             ]),
                             ..Clip::new(mono(triangle(4000, 83, 0.7)), 600)
                         }],
@@ -185,6 +179,11 @@ pub fn scenes() -> Vec<Scene> {
                 ],
             )),
             frames: 4800,
+        },
+        Scene {
+            name: "envelope_shapes",
+            project: Arc::new(shaped()),
+            frames: 9600,
         },
         Scene {
             name: "eq_bell_and_cut",
@@ -272,6 +271,55 @@ pub fn scenes() -> Vec<Scene> {
             frames: 9600,
         },
     ]
+}
+
+/// Every shape a segment has, bent and not, over 7000 source frames.
+pub fn shaped_envelope() -> Arc<[EnvPoint]> {
+    let p = |at, gain, shape, tension, steps| EnvPoint {
+        shape,
+        tension,
+        steps,
+        ..EnvPoint::new(at, gain)
+    };
+    Arc::new([
+        p(100, 0.0, AutoShape::Curve, 0.7, 4),
+        p(1200, 1.0, AutoShape::Curve, -0.5, 4),
+        p(2000, 0.25, AutoShape::S, 0.3, 4),
+        p(3000, 1.25, AutoShape::Hold, 0.0, 4),
+        p(4500, 0.2, AutoShape::Stairs, 0.0, 3),
+        p(7000, 1.0, AutoShape::Curve, 0.0, 4),
+    ])
+}
+
+/// The shaped envelope on a clip, on it turned around, and stretched.
+fn shaped() -> Project {
+    let clip = Clip {
+        envelope: shaped_envelope(),
+        ..Clip::new(mono(triangle(7200, 83, 0.4)), 0)
+    };
+    let mut back = Clip {
+        start: 600,
+        ..clip.clone()
+    };
+    back.reverse();
+    back.retime(RATE, None);
+    let long = retimed(
+        Clip {
+            offset: 1000,
+            ..clip.clone()
+        },
+        1.5,
+        0.0,
+    );
+    let track = |clip, pan| Track {
+        clips: vec![clip],
+        pan,
+        ..Track::default()
+    };
+    Project::with_tracks(
+        RATE,
+        vec![track(clip, -1.0), track(back, 1.0), track(long, 0.0)],
+    )
 }
 
 /// An automation clip from (frame, travel, shape, tension) points.

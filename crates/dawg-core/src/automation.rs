@@ -35,6 +35,12 @@ use crate::model::{Project, Track, MASTER, MAX_TAIL_SECONDS};
 /// How long a hold's or a stair's jump takes, seconds: a straight slope, so
 /// a step in a curve never clicks.
 pub const JUMP_SECONDS: f64 = 0.02;
+
+/// [`JUMP_SECONDS`] in whole frames at `rate`.
+pub fn jump_frames(rate: u32) -> f64 {
+    (JUMP_SECONDS * rate as f64).round()
+}
+
 /// How sharply a tension of 1 bends: see [`bend`].
 pub const TENSION: f64 = 12.0;
 /// Fewest and most stairs in a segment.
@@ -56,6 +62,13 @@ pub enum AutoShape {
     Stairs,
 }
 
+impl AutoShape {
+    /// Goes in jumps rather than all along the segment.
+    pub(crate) fn jumps(self) -> bool {
+        matches!(self, AutoShape::Hold | AutoShape::Stairs)
+    }
+}
+
 /// One point of an automation curve, and the segment that follows it.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -74,7 +87,7 @@ pub struct AutoPoint {
     pub steps: u8,
 }
 
-fn default_steps() -> u8 {
+pub(crate) fn default_steps() -> u8 {
     4
 }
 
@@ -242,6 +255,38 @@ fn jump(into: f64, whole: f64, slope: f64) -> f64 {
     ((into - (whole - slope)) / slope).clamp(0.0, 1.0)
 }
 
+/// How far a segment `len` frames long has come from its first point's value
+/// (0) to the next one's (1), `into` frames in: the `y` of [`curve_at`],
+/// shared with clip volume envelopes. Real-time safe.
+pub(crate) fn rise(
+    shape: AutoShape,
+    tension: f64,
+    steps: u8,
+    into: f64,
+    len: f64,
+    slope: f64,
+) -> f64 {
+    let t = into / len;
+    match shape {
+        AutoShape::Curve => bend(t, tension),
+        AutoShape::S => {
+            let k = 3.0 * 4f64.powf(tension) / TENSION;
+            if t < 0.5 {
+                0.5 * bend(2.0 * t, k)
+            } else {
+                1.0 - 0.5 * bend(2.0 - 2.0 * t, k)
+            }
+        }
+        AutoShape::Hold => jump(into, len, slope.min(len)),
+        AutoShape::Stairs => {
+            let n = steps.clamp(MIN_STEPS, MAX_STEPS) as f64;
+            let tread = len / n;
+            let at = (into / tread).floor().min(n - 1.0);
+            (at + jump(into - at * tread, tread, slope.min(tread / 2.0))) / n
+        }
+    }
+}
+
 /// The curve through `points` (sorted by `at`) at `x` frames from its
 /// start, as travel. `slope` is how long a jump takes, in frames:
 /// [`JUMP_SECONDS`] at the project's rate. NaN for no points.
@@ -273,25 +318,7 @@ pub fn curve_at(points: &[AutoPoint], x: f64, slope: f64) -> f64 {
     let a = &points[k - 1];
     let len = (b.at - a.at) as f64;
     let into = x - a.at as f64;
-    let t = into / len;
-    let y = match a.shape {
-        AutoShape::Curve => bend(t, a.tension),
-        AutoShape::S => {
-            let k = 3.0 * 4f64.powf(a.tension) / TENSION;
-            if t < 0.5 {
-                0.5 * bend(2.0 * t, k)
-            } else {
-                1.0 - 0.5 * bend(2.0 - 2.0 * t, k)
-            }
-        }
-        AutoShape::Hold => jump(into, len, slope.min(len)),
-        AutoShape::Stairs => {
-            let n = a.steps.clamp(MIN_STEPS, MAX_STEPS) as f64;
-            let tread = len / n;
-            let at = (into / tread).floor().min(n - 1.0);
-            (at + jump(into - at * tread, tread, slope.min(tread / 2.0))) / n
-        }
-    };
+    let y = rise(a.shape, a.tension, a.steps, into, len, slope);
     a.value + (b.value - a.value) * y
 }
 
@@ -856,7 +883,7 @@ impl Automation {
             return None;
         }
         by_target.sort_by_key(|(t, ..)| *t);
-        let slope = (JUMP_SECONDS * p.sample_rate as f64).round();
+        let slope = jump_frames(p.sample_rate);
         let curves: Vec<AutoCurve> = by_target
             .into_iter()
             .map(|(target, info, mut clips)| {
@@ -1252,7 +1279,7 @@ pub(crate) fn trim(
 /// a hold before its jump) the cut gets a point of its own.
 pub(crate) fn split(p: &mut Project, clip: u64, at: u64) -> Result<(), CommandError> {
     let (l, i) = clip_index(p, clip)?;
-    let slope = (JUMP_SECONDS * p.sample_rate as f64).round();
+    let slope = jump_frames(p.sample_rate);
     let c = &p.automation_lanes[l].clips[i];
     if at < c.start + MIN_CLIP || at + MIN_CLIP > c.end() {
         return err("split inside the clip, away from its edges");

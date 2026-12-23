@@ -151,13 +151,13 @@ fn saved_file_matches_playback() {
         container_bytes: 4,
         float: true,
     };
-    let signal: Vec<f64> = common::triangle(8000, 101, 0.8)
+    let signal: Vec<f64> = common::triangle(16_000, 101, 0.8)
         .into_iter()
         .map(f64::from)
         .collect();
     let file = WavFile::parse(encode_simple(format, &signal)).unwrap();
     let source = Arc::new(file.decode());
-    let clip = dawg_core::Clip {
+    let plain = dawg_core::Clip {
         offset: 500,
         len: 3000,
         gain: 1.4,
@@ -165,6 +165,21 @@ fn saved_file_matches_playback() {
         fade_out: 900,
         ..dawg_core::Clip::new(source, 500)
     };
+    let shaped = dawg_core::Clip {
+        offset: 0,
+        len: 8000,
+        envelope: common::shaped_envelope(),
+        ..plain.clone()
+    };
+    for clip in [plain, shaped] {
+        assert_saved_as_played(&file, clip);
+    }
+}
+
+fn assert_saved_as_played(file: &dawg_core::wav::WavFile, clip: dawg_core::Clip) {
+    use dawg_core::wav::WavFile;
+    use std::sync::Arc;
+
     let project = Arc::new(dawg_core::Project::with_tracks(
         common::RATE,
         vec![dawg_core::Track {

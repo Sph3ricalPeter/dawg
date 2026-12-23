@@ -2,7 +2,9 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
-use crate::automation::{AutoLane, WorkedOut};
+use crate::automation::{
+    default_steps, rise, AutoLane, AutoShape, WorkedOut, MAX_STEPS, MIN_STEPS,
+};
 use crate::device::Device;
 
 /// The longest tail playback and export wait for after the last clip.
@@ -84,7 +86,9 @@ impl Source {
     }
 }
 
-/// One point of a clip's volume envelope.
+/// One point of a clip's volume envelope, and the segment that follows it,
+/// which has an automation curve's shapes. The segment's fields are left out
+/// of JSON when they are a straight line's.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct EnvPoint {
     /// Source frame the point sits on, so trimming a clip never slides its
@@ -92,6 +96,90 @@ pub struct EnvPoint {
     pub at: u64,
     /// Linear gain, 0 to [`ENV_MAX`].
     pub gain: f32,
+    /// As [`crate::AutoPoint`]'s: -1 to 1, 0 is straight.
+    #[serde(default, skip_serializing_if = "is_straight")]
+    pub tension: f64,
+    #[serde(default, skip_serializing_if = "is_curve")]
+    pub shape: AutoShape,
+    /// Stairs in the segment, 2 to 32.
+    #[serde(default = "default_steps", skip_serializing_if = "is_default_steps")]
+    pub steps: u8,
+    /// A hold or stairs turned around with its clip: each jump comes at the
+    /// start of its step instead of at the end. Nothing on the other
+    /// shapes, whose mirror image is a tension.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mirrored: bool,
+}
+
+fn is_straight(tension: &f64) -> bool {
+    *tension == 0.0
+}
+
+fn is_curve(shape: &AutoShape) -> bool {
+    *shape == AutoShape::Curve
+}
+
+fn is_default_steps(steps: &u8) -> bool {
+    *steps == default_steps()
+}
+
+impl EnvPoint {
+    /// A point with a straight line after it.
+    pub fn new(at: u64, gain: f32) -> EnvPoint {
+        EnvPoint {
+            at,
+            gain,
+            tension: 0.0,
+            shape: AutoShape::Curve,
+            steps: default_steps(),
+            mirrored: false,
+        }
+    }
+
+    /// The point with its segment's settings in range.
+    pub(crate) fn tidy(self) -> EnvPoint {
+        EnvPoint {
+            tension: if self.tension.is_finite() {
+                self.tension.clamp(-1.0, 1.0)
+            } else {
+                0.0
+            },
+            steps: self.steps.clamp(MIN_STEPS, MAX_STEPS),
+            mirrored: self.mirrored && self.shape.jumps(),
+            ..self
+        }
+    }
+
+    /// This point at `at`, starting the mirror image of `seg`'s segment.
+    fn facing(self, at: u64, seg: &EnvPoint) -> EnvPoint {
+        EnvPoint {
+            at,
+            gain: self.gain,
+            // An S is its own mirror image.
+            tension: if seg.shape == AutoShape::Curve {
+                -seg.tension
+            } else {
+                seg.tension
+            },
+            shape: seg.shape,
+            steps: seg.steps,
+            mirrored: seg.shape.jumps() && !seg.mirrored,
+        }
+    }
+
+    /// The gain at source frame `at`, from this point to the next, `b`.
+    /// `slope` is how long a jump takes, in source frames.
+    #[inline]
+    fn toward(&self, b: &EnvPoint, at: u64, slope: f64) -> f64 {
+        let len = (b.at - self.at) as f64;
+        let into = (at - self.at) as f64;
+        let y = if self.mirrored {
+            1.0 - rise(self.shape, self.tension, self.steps, len - into, len, slope)
+        } else {
+            rise(self.shape, self.tension, self.steps, into, len, slope)
+        };
+        self.gain as f64 + (b.gain as f64 - self.gain as f64) * y
+    }
 }
 
 /// Tempo of a new project.
@@ -154,8 +242,8 @@ pub struct Clip {
     /// other clip; [`Clip::audio`] holds the reversed audio.
     pub reversed: bool,
     /// Volume envelope, sorted by `at`. Empty is flat at unity; between
-    /// points the gain is a straight line, and it holds the first and last
-    /// values outside them.
+    /// points the gain goes by the first one's shape, and it holds the first
+    /// and last values outside them.
     pub envelope: Arc<[EnvPoint]>,
     /// Timeline frames per source frame: 2.0 plays the audio twice as long,
     /// at the same pitch.
@@ -247,14 +335,14 @@ impl Clip {
         let frames = self.source.frames();
         self.offset = frames.saturating_sub(self.offset + self.covered());
         let last = frames.saturating_sub(1);
-        let env: Vec<EnvPoint> = self
-            .envelope
-            .iter()
+        // A segment belongs to the point before it, which from the other end
+        // is the one that was after it. The last point's leads nowhere, and
+        // goes to the new last one, so turning back restores it.
+        let env = &self.envelope;
+        let n = env.len();
+        let env: Vec<EnvPoint> = (0..n)
             .rev()
-            .map(|p| EnvPoint {
-                at: last - p.at.min(last),
-                gain: p.gain,
-            })
+            .map(|i| env[i].facing(last - env[i].at.min(last), &env[(i + n - 1) % n]))
             .collect();
         self.envelope = env.into();
         self.reversed = !self.reversed;
@@ -311,9 +399,11 @@ impl Clip {
         f
     }
 
-    /// Envelope gain at source frame `at`. Real-time safe.
+    /// Envelope gain at source frame `at`. `jump` is how long a hold's or a
+    /// stair's jump takes as it plays, in timeline frames:
+    /// [`crate::automation::jump_frames`]. Real-time safe.
     #[inline]
-    pub fn envelope_at(&self, at: u64) -> f64 {
+    pub fn envelope_at(&self, at: u64, jump: f64) -> f64 {
         let env = &self.envelope[..];
         let (first, last) = match (env.first(), env.last()) {
             (Some(f), Some(l)) => (f, l),
@@ -327,16 +417,15 @@ impl Clip {
         }
         // First point past `at`; there is one before it.
         let k = env.partition_point(|p| p.at <= at);
-        let (a, b) = (&env[k - 1], &env[k]);
-        let t = (at - a.at) as f64 / (b.at - a.at) as f64;
-        a.gain as f64 + (b.gain as f64 - a.gain as f64) * t
+        env[k - 1].toward(&env[k], at, jump / self.stretch)
     }
 
     /// Total multiplier (clip gain, fades and envelope) at frame `i` of the
-    /// clip. The renderer and the WAV export both use it.
+    /// clip; `jump` as for [`Clip::envelope_at`]. The renderer and the WAV
+    /// export both use it.
     #[inline]
-    pub fn gain_at(&self, i: u64) -> f64 {
-        self.gain as f64 * self.fade_at(i) * self.envelope_at(self.source_at(i))
+    pub fn gain_at(&self, i: u64, jump: f64) -> f64 {
+        self.gain as f64 * self.fade_at(i) * self.envelope_at(self.source_at(i), jump)
     }
 
     /// True when the clip plays the source's frames unchanged.
@@ -737,5 +826,173 @@ impl Project {
             .chain(auto)
             .max()
             .unwrap_or(0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn shaped(at: u64, gain: f32, shape: AutoShape, tension: f64, steps: u8) -> EnvPoint {
+        EnvPoint {
+            shape,
+            tension,
+            steps,
+            ..EnvPoint::new(at, gain)
+        }
+    }
+
+    fn with_envelope(env: Vec<EnvPoint>) -> Clip {
+        Clip {
+            envelope: env.into(),
+            ..Clip::new(Arc::new(Source::new(1, vec![1.0; 20_000])), 0)
+        }
+    }
+
+    fn every_shape() -> Clip {
+        with_envelope(vec![
+            shaped(100, 0.1, AutoShape::Curve, 0.6, 4),
+            shaped(3_000, 1.0, AutoShape::Curve, 0.0, 4),
+            shaped(5_000, 0.3, AutoShape::S, 0.8, 4),
+            shaped(9_000, 1.2, AutoShape::Hold, 0.0, 4),
+            shaped(13_000, 0.2, AutoShape::Stairs, 0.0, 5),
+            shaped(18_000, 0.9, AutoShape::Curve, 0.4, 4),
+        ])
+    }
+
+    #[test]
+    fn a_plain_envelope_is_the_straight_line_it_always_was() {
+        let c = with_envelope(vec![
+            EnvPoint::new(7, 0.3),
+            EnvPoint::new(1_000, 1.1),
+            EnvPoint::new(1_003, 0.0),
+        ]);
+        for at in 0..1_100u64 {
+            let line = |a: &EnvPoint, b: &EnvPoint| {
+                let t = (at - a.at) as f64 / (b.at - a.at) as f64;
+                a.gain as f64 + (b.gain as f64 - a.gain as f64) * t
+            };
+            let e = &c.envelope;
+            let want = match at {
+                0..=7 => 0.3f32 as f64,
+                8..=999 => line(&e[0], &e[1]),
+                1_000..=1_002 => line(&e[1], &e[2]),
+                _ => 0.0,
+            };
+            assert_eq!(c.envelope_at(at, 960.0).to_bits(), want.to_bits(), "{at}");
+        }
+        assert_eq!(with_envelope(Vec::new()).envelope_at(5, 960.0), 1.0);
+    }
+
+    #[test]
+    fn an_envelope_goes_as_an_automation_curve_does() {
+        use crate::automation::{curve_at, AutoPoint};
+        let c = every_shape();
+        let points: Vec<AutoPoint> = c
+            .envelope
+            .iter()
+            .map(|p| AutoPoint {
+                tension: p.tension,
+                shape: p.shape,
+                steps: p.steps,
+                ..AutoPoint::new(p.at, p.gain as f64)
+            })
+            .collect();
+        for at in 0..20_000 {
+            let want = curve_at(&points, at as f64, 960.0);
+            assert_eq!(c.envelope_at(at, 960.0), want, "{at}");
+        }
+    }
+
+    #[test]
+    fn envelope_jumps_are_short_slopes_however_the_clip_is_stretched() {
+        for stretch in [0.5, 1.0, 4.0] {
+            let mut c = every_shape();
+            c.stretch = stretch;
+            // From the hold on.
+            let first = (9_000.0 * stretch) as u64;
+            let mut last = c.envelope_at(c.source_at(first), 960.0);
+            for i in first + 1..c.max_len(0) {
+                let g = c.envelope_at(c.source_at(i), 960.0);
+                // The steepest is the hold's 1.0 over 960 frames of the
+                // timeline; a stretched source frame lasts `stretch` of them.
+                let most = 1.01 / 960.0 * stretch.max(1.0);
+                assert!((g - last).abs() <= most, "x{stretch} at {i}: {last} to {g}");
+                last = g;
+            }
+        }
+    }
+
+    #[test]
+    fn reversing_mirrors_every_shape_and_back_again() {
+        let c = every_shape();
+        let mut r = c.clone();
+        r.reverse();
+        assert_eq!(r.envelope[0].shape, AutoShape::Stairs);
+        assert!(r.envelope[0].mirrored && r.envelope[1].mirrored);
+        assert_eq!(
+            (r.envelope[4].shape, r.envelope[4].tension),
+            (AutoShape::Curve, -0.6)
+        );
+        for at in 0..20_000 {
+            let (a, b) = (c.envelope_at(at, 960.0), r.envelope_at(19_999 - at, 960.0));
+            assert!((a - b).abs() < 1e-9, "{at}: {a}, reversed {b}");
+        }
+        r.reverse();
+        assert_eq!(r.envelope, c.envelope);
+        assert!(r.same_edit(&c));
+    }
+
+    /// An envelope with every shape and the same one reversed, for the UI's
+    /// copy of [`Clip::envelope_at`]. `DAWG_BLESS=1` writes it anew.
+    #[test]
+    fn the_envelope_matches_the_shared_vectors() {
+        let mut clips = [every_shape(), every_shape(), every_shape()];
+        clips[1].reverse();
+        clips[2].stretch = 2.5;
+        let now: Vec<_> = clips
+            .iter()
+            .map(|c| {
+                let at = |i: u64| (i * 127, c.envelope_at(i * 127, 960.0));
+                serde_json::json!({
+                    "stretch": c.stretch,
+                    "envelope": &c.envelope[..],
+                    "samples": (0..157).map(at).collect::<Vec<_>>(),
+                })
+            })
+            .collect();
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/envelope_vectors.json");
+        if std::env::var_os("DAWG_BLESS").is_some() {
+            let file = serde_json::json!({
+                "about": "Clip volume envelopes (Clip::envelope_at): the gain at source frames, for the UI's tests. jump is 20 ms at 48 kHz, in timeline frames.",
+                "jump": 960,
+                "clips": now,
+            });
+            std::fs::write(path, file.to_string() + "\n").unwrap();
+        }
+        let saved: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        for (a, b) in saved["clips"].as_array().unwrap().iter().zip(&now) {
+            assert_eq!(a["envelope"], b["envelope"]);
+            let samples = |v: &serde_json::Value| -> Vec<(u64, f64)> {
+                serde_json::from_value(v["samples"].clone()).unwrap()
+            };
+            for (was, is) in samples(a).into_iter().zip(samples(b)) {
+                assert!((was.1 - is.1).abs() < 1e-9, "{is:?}, not {was:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_plain_envelope_point_is_saved_as_before() {
+        let json = |p: &EnvPoint| serde_json::to_string(p).unwrap();
+        assert_eq!(json(&EnvPoint::new(5, 0.5)), r#"{"at":5,"gain":0.5}"#);
+        let old: EnvPoint = serde_json::from_str(r#"{"at":5,"gain":0.5}"#).unwrap();
+        assert_eq!(old, EnvPoint::new(5, 0.5));
+        let new = EnvPoint {
+            mirrored: true,
+            ..shaped(5, 0.5, AutoShape::Stairs, 0.0, 7)
+        };
+        assert_eq!(serde_json::from_str::<EnvPoint>(&json(&new)).unwrap(), new);
     }
 }

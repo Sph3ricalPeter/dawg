@@ -58,7 +58,8 @@ pub enum Command {
         reversed: bool,
     },
     /// Replace a clip's volume envelope. Points are source frames and linear
-    /// gains (0 to 1.25); they are sorted, and gains are clamped.
+    /// gains (0 to 1.25), each with the shape of the segment after it (left
+    /// out, a straight line); they are sorted, and values are clamped.
     SetEnvelope {
         clip: u64,
         points: Vec<EnvPoint>,
@@ -621,9 +622,12 @@ impl Command {
                             pt.at
                         ));
                     }
+                    if !pt.tension.is_finite() {
+                        return err("an envelope tension must be a number");
+                    }
                     pts.push(EnvPoint {
-                        at: pt.at,
                         gain: gain.clamp(0.0, ENV_MAX),
+                        ..pt.tidy()
                     });
                 }
                 pts.sort_by_key(|pt| pt.at);
@@ -1277,36 +1281,49 @@ mod tests {
     fn envelopes_are_sorted_and_clamped() {
         let p = Command::SetEnvelope {
             clip: 2,
-            points: vec![
-                EnvPoint { at: 500, gain: 0.0 },
-                EnvPoint { at: 100, gain: 9.0 },
-            ],
+            points: vec![EnvPoint::new(500, 0.0), EnvPoint::new(100, 9.0)],
         }
         .apply(&project())
         .unwrap();
         let c = clip(&p, 2);
         assert_eq!(
             &c.envelope[..],
-            &[
-                EnvPoint {
-                    at: 100,
-                    gain: ENV_MAX
-                },
-                EnvPoint { at: 500, gain: 0.0 }
-            ]
+            &[EnvPoint::new(100, ENV_MAX), EnvPoint::new(500, 0.0)]
         );
-        assert_eq!(c.envelope_at(0), ENV_MAX as f64);
-        assert_eq!(c.envelope_at(300), ENV_MAX as f64 / 2.0);
-        assert_eq!(c.envelope_at(900), 0.0);
+        assert_eq!(c.envelope_at(0, 0.0), ENV_MAX as f64);
+        assert_eq!(c.envelope_at(300, 0.0), ENV_MAX as f64 / 2.0);
+        assert_eq!(c.envelope_at(900, 0.0), 0.0);
         assert!(Command::SetEnvelope {
             clip: 2,
-            points: vec![EnvPoint {
-                at: 1000,
-                gain: 1.0
-            }]
+            points: vec![EnvPoint::new(1000, 1.0)]
         }
         .apply(&p)
         .is_err());
+    }
+
+    #[test]
+    fn an_envelope_takes_shapes_and_keeps_them_in_range() {
+        let cmd: Command = serde_json::from_str(
+            r#"{"type":"set_envelope","clip":2,"points":[
+                {"at":0,"gain":1.0,"shape":"stairs","steps":99,"mirrored":true},
+                {"at":500,"gain":0.0,"tension":-3,"mirrored":true},
+                {"at":900,"gain":1.0}]}"#,
+        )
+        .unwrap();
+        let p = cmd.apply(&project()).unwrap();
+        let e = &clip(&p, 2).envelope;
+        assert_eq!((e[0].steps, e[0].mirrored), (32, true));
+        // Only jumps can be mirrored: a curve's mirror image is a tension.
+        assert_eq!((e[1].tension, e[1].mirrored), (-1.0, false));
+        assert_eq!(e[2], EnvPoint::new(900, 1.0));
+        let bad = Command::SetEnvelope {
+            clip: 2,
+            points: vec![EnvPoint {
+                tension: f64::NAN,
+                ..EnvPoint::new(0, 1.0)
+            }],
+        };
+        assert!(bad.apply(&p).is_err());
     }
 
     #[test]
@@ -1621,7 +1638,7 @@ mod tests {
             c.start = 50;
             c.offset = 100;
             c.len = 300;
-            c.envelope = vec![EnvPoint { at: 150, gain: 0.5 }].into();
+            c.envelope = vec![EnvPoint::new(150, 0.5)].into();
         }
         let rev = Command::ReverseClip {
             clip: 2,
@@ -1638,8 +1655,8 @@ mod tests {
         // Same envelope gain on the same audio.
         let before = clip(&p, 2);
         assert_eq!(
-            before.envelope_at(before.source_at(50)),
-            c.envelope_at(c.source_at(249))
+            before.envelope_at(before.source_at(50), 0.0),
+            c.envelope_at(c.source_at(249), 0.0)
         );
         // Back again is where it started.
         let r = Command::ReverseClip {

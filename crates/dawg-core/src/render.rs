@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use crate::automation::Target;
+use crate::automation::{jump_frames, Target};
 use crate::device::{Device, MAX_DEVICES};
 use crate::follow::{grid_after, held_tail, Follow, Part, Values};
 use crate::fx::{Io, Ramp};
@@ -1153,11 +1153,12 @@ impl Renderer {
         }
         // Past the metered channels: straight into the master, no devices
         // and no smoothing.
+        let jump = jump_frames(project.sample_rate);
         for track in project.tracks.iter().skip(METER_TRACKS) {
             if !self.ring_out && !track.sends.is_empty() && project.audible(track) {
                 let (gl, gr) = track.side_gains();
                 for clip in &track.clips {
-                    mix_clip(clip, from, to, out, gl, gr, None);
+                    mix_clip(clip, from, to, out, gl, gr, jump, None);
                 }
             }
         }
@@ -1268,6 +1269,7 @@ impl Renderer {
         } = mix;
         let block = self.blocks;
         let rate = self.project.sample_rate as f64;
+        let jump = jump_frames(self.project.sample_rate);
         let bpm = self.project.bpm;
         let (edit_left, edit_whole) = (self.edit_left as u64, self.edit_whole as f32);
         let Renderer {
@@ -1349,7 +1351,7 @@ impl Renderer {
                     continue;
                 }
                 let g = st.clip_gain(clip, block, ramp);
-                let (l, r) = mix_clip(clip, from, to, out, gl, gr, Some(g));
+                let (l, r) = mix_clip(clip, from, to, out, gl, gr, jump, Some(g));
                 pl = pl.max(l);
                 pr = pr.max(r);
             }
@@ -1368,14 +1370,14 @@ impl Renderer {
                 continue;
             }
             let g = st.clip_gain(clip, block, ramp);
-            mix_clip(clip, from, to, buf, 1.0, 1.0, Some(g));
+            mix_clip(clip, from, to, buf, 1.0, 1.0, jump, Some(g));
         }
         if let Some(old) = old {
             // From the old clips to the new, in a straight line.
             let prev = &mut bufs.prev[..len];
             prev.fill(0.0);
             for clip in old {
-                mix_clip(clip, from, to, prev, 1.0, 1.0, None);
+                mix_clip(clip, from, to, prev, 1.0, 1.0, jump, None);
             }
             let fs = buf.as_chunks_mut::<OUT_CHANNELS>().0;
             let done = from + edit_left;
@@ -1479,7 +1481,9 @@ impl Renderer {
 
 /// Adds `clip`'s timeline frames `from..to` into `out` (interleaved stereo
 /// from `from`), times `gl` and `gr`, with the clip's gain taken from `ramp`
-/// while that moves. Returns the peak per side.
+/// while that moves. `jump` as for [`Clip::envelope_at`]. Returns the peak
+/// per side.
+#[allow(clippy::too_many_arguments)]
 #[inline]
 fn mix_clip(
     clip: &Clip,
@@ -1488,6 +1492,7 @@ fn mix_clip(
     out: &mut [f32],
     gl: f32,
     gr: f32,
+    jump: f64,
     mut ramp: Option<&mut Ramp>,
 ) -> (f32, f32) {
     let (mut pl, mut pr) = (0.0f32, 0.0f32);
@@ -1503,10 +1508,10 @@ fn mix_clip(
         let g = match ramp.as_deref_mut().filter(|r| r.moving()) {
             Some(ramp) => {
                 let g = ramp.next() as f64;
-                (g * clip.fade_at(rel) * clip.envelope_at(clip.source_at(rel))) as f32
+                (g * clip.fade_at(rel) * clip.envelope_at(clip.source_at(rel), jump)) as f32
             }
             None if unity => 1.0,
-            None => clip.gain_at(rel) as f32,
+            None => clip.gain_at(rel, jump) as f32,
         };
         let i = (t - from) as usize * OUT_CHANNELS;
         let (l, r) = (l * (g * gl), r * (g * gr));
@@ -1671,7 +1676,7 @@ mod tests {
         let edits: [fn(&mut Clip); 4] = [
             |c| c.len = 100,
             |c| c.offset = 30_000,
-            |c| c.envelope = Arc::new([crate::model::EnvPoint { at: 0, gain: 0.0 }]),
+            |c| c.envelope = Arc::new([crate::model::EnvPoint::new(0, 0.0)]),
             |c| c.fade_in = 1000,
         ];
         for (n, edit) in edits.iter().enumerate() {

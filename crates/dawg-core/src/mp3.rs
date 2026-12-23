@@ -30,6 +30,7 @@ use symphonia::core::io::{MediaSourceStream, MediaSourceStreamOptions};
 use symphonia::core::meta::MetadataOptions;
 use symphonia::core::probe::Hint;
 
+use crate::automation::jump_frames;
 use crate::model::{Clip, Source};
 
 /// Bitrate used when the source isn't an MP3 (a WAV exported as MP3).
@@ -405,12 +406,13 @@ pub fn encode_clip(
 
     const BLOCK: u64 = 8192;
     let mut pcm = Vec::with_capacity(BLOCK as usize * n);
+    let jump = jump_frames(rate);
     let mut i = 0;
     while i < clip.len {
         let end = (i + BLOCK).min(clip.len);
         pcm.clear();
         for k in i..end {
-            let g = clip.gain_at(k);
+            let g = clip.gain_at(k, jump);
             let f = (clip.offset + k) as usize * n;
             for x in &s[f..f + n] {
                 pcm.push(if g == 1.0 { *x } else { (*x as f64 * g) as f32 });

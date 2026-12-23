@@ -1108,7 +1108,15 @@ fn clip_diff(
     }
     if b.envelope != a.envelope {
         let (n, m) = (b.envelope.len(), a.envelope.len());
-        let text = if n == m {
+        let put = |c: &Clip| {
+            c.envelope
+                .iter()
+                .map(|p| (p.at, p.gain))
+                .collect::<Vec<_>>()
+        };
+        let text = if n == m && put(b) == put(a) {
+            format!("{m} points, reshaped")
+        } else if n == m {
             format!("{m} points, moved")
         } else {
             arrow(n.to_string(), format!("{m} points"))

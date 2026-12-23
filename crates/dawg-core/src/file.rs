@@ -10,6 +10,7 @@ use std::path::Path;
 
 use serde::Serialize;
 
+use crate::automation::jump_frames;
 use crate::model::Clip;
 use crate::mp3::{self, Mp3Error, Mp3File, Tags};
 use crate::wav::{encode_simple, WavError, WavFile, WavFormat};
@@ -170,8 +171,9 @@ impl AudioFile {
                 let ch = f.channels() as usize;
                 let s = clip.source.samples();
                 let mut out = Vec::with_capacity(clip.len as usize * ch);
+                let jump = jump_frames(f.sample_rate());
                 for i in 0..clip.len {
-                    let g = clip.gain_at(i);
+                    let g = clip.gain_at(i, jump);
                     let at = (clip.offset + i) as usize * ch;
                     out.extend(s[at..at + ch].iter().map(|x| *x as f64 * g));
                 }
