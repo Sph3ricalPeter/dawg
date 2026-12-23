@@ -3776,6 +3776,29 @@ body.sizing-v * {
 .mxs.nogo {
   opacity: 0.32;
 }
+/* Dragging a strip by its name: the others slide aside, cables wait. */
+.strips.reorder .mxs {
+  transition: transform 0.14s ease-out;
+}
+.strips.reorder.settle .mxs,
+.strips.reorder .mxs.lifted {
+  transition: none;
+}
+.strips .mxs.lifted {
+  position: relative;
+  z-index: 1;
+  box-shadow: var(--shadow-sm);
+  border-color: var(--line-active);
+}
+.strips.reorder .cables {
+  opacity: 0;
+}
+.mxp .mxs:not(.master) .sname {
+  cursor: grab;
+}
+.strips.reorder .sname {
+  cursor: grabbing;
+}
 .sname {
   height: 20px;
   flex: none;

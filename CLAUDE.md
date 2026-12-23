@@ -96,7 +96,9 @@ Plan and spec: the "dawg: design" Claude Doc. UI reference: the design mockup
   Mixer and chain: `components/ChainPanel.tsx` (the selected channel's
   device cards; each kind's card, name, defaults and hints are a file in
   `src/devices`, built from `devices/kit.tsx`), `components/MixerPanel.tsx`
-  (strips, route row, cables, meters drawn on one canvas),
+  (strips, route row, cables, meters drawn on one canvas; drag a strip by
+  its name to reorder, which moves the track since strips follow the
+  timeline order),
   `RouteMenus.tsx` (sends, sidechain, add device), `lib/mixer.ts` (channel
   numbers, loop checks as the engine's), `lib/chain-edit.ts` (edits as
   drafts while dragging). The mixer is one fixed design (narrow strips,
