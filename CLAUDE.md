@@ -42,8 +42,11 @@ Plan and spec: the "dawg: design" Claude Doc. UI reference: the design mockup
   and scales that the UI and the agent docs read) and `follow` (the audio
   thread's side: how `Renderer` takes values from the curves, and overrides).
   Points hold travel, 0 to 1; `FieldInfo::value` maps it to real units.
-  `tests/automation_vectors.json` holds curve samples for a UI copy of
-  `curve_at` to be tested against.
+  A clip's volume envelope (`EnvPoint`) bends its segments with the same
+  function (`automation::rise`): its points hold gain at source frames, and
+  `mirrored` marks a shape that a reversed clip plays backwards.
+  `tests/automation_vectors.json` and `envelope_vectors.json` hold samples
+  for the UI's copy of both curves to be tested against.
 - `crates/dawg-cli`: `dawg-cli` for scripts (info, analyze, render a
   waveform PNG, trim/gain/normalize as dry runs until `--yes` or `--out`,
   export) and `dawg-cli mcp`, the MCP server (`mcp.rs`, JSON-RPC on stdio):
@@ -113,8 +116,7 @@ Plan and spec: the "dawg: design" Claude Doc. UI reference: the design mockup
   compact volume, cables always shown): don't add layout options. Knob
   colours mean a concern: `--k-vol` level, `--k-pan` stereo, `--k-time`
   time and shape. No AI-specific UI in either panel.
-  Automation: `components/AutoLane.tsx` (a lane, its clips, editing the
-  curve), `AutoClipPanel.tsx` (a clip's settings), `ControlMenu.tsx`
+  Automation: `components/AutoLane.tsx` (a lane and its clips), `AutoClipPanel.tsx` (a clip's settings), `ControlMenu.tsx`
   (right-click on a control, and the control picker). `lib/automation.ts` is
   the engine's curve maths again (`npm test` checks it against
   fixtures the engine writes in `crates/dawg-core/tests`), `lib/controls.ts` what can be
@@ -124,7 +126,9 @@ Plan and spec: the "dawg: design" Claude Doc. UI reference: the design mockup
   `lib/live-controls.ts` calls each frame while its curve moves it. Never
   re-render React for that. Turning it goes through its `hold` (or
   `holdIfAutomated`) first. `lib/clip-drag.ts` has the gestures audio and
-  automation clips share.
+  automation clips share, and `lib/use-curve.tsx` the editor of the curve on
+  either (an automation clip's, a clip's volume envelope): points, bends,
+  shapes, and moving the stretch inside the ruler's range.
   Tabs: `components/Tabs.tsx` is the row in the title bar; the session
   store keeps the front tab's `session` and, per tab in the back, what it
   was left showing (view, playhead, selection, EQ), and the waveform cache

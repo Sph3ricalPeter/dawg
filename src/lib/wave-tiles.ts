@@ -1,5 +1,6 @@
 import { api } from "@/lib/api";
-import { clamp, dbToGain, envelopeAt, fadeAt, srcAt } from "@/lib/format";
+import { envelopeAt, envSlope } from "@/lib/automation";
+import { clamp, dbToGain, fadeAt, srcAt } from "@/lib/format";
 import { type ClipState } from "@/lib/api";
 import { useSession } from "@/stores/session-store";
 import { drawTile, TILE_W, type TileJob } from "@/lib/wave-draw";
@@ -235,11 +236,17 @@ function shapeOf(clip: ClipState, src: Source): string {
   return `${base}|${clip.offset}|${clip.len}|${clip.stretch}|${clip.fadeIn}|${clip.fadeOut}|${clip.fadeInCurve}|${clip.fadeOutCurve}|${JSON.stringify(clip.envelope)}`;
 }
 
-/** The clip's level at source frame `u` (as the clip counts them). */
-function gainAt(clip: ClipState, gain: number, plain: boolean, u: number): number {
+/** The clip's level at source frame `u` (as the clip counts them). `slope`
+ * is `slopeOf` the clip. */
+function gainAt(clip: ClipState, gain: number, plain: boolean, u: number, slope: number): number {
   if (plain) return gain;
   const rel = clamp((u - clip.offset) * clip.stretch, 0, clip.len - 1);
-  return gain * fadeAt(clip, rel) * envelopeAt(clip.envelope, srcAt(clip, rel));
+  return gain * fadeAt(clip, rel) * envelopeAt(clip.envelope, srcAt(clip, rel), slope);
+}
+
+/** How long the jumps of the clip's envelope take, in source frames. */
+function slopeOf(clip: ClipState): number {
+  return envSlope(clip.stretch, useSession.getState().session?.rate ?? 48_000);
 }
 
 /** The peaks and levels tile `k` of level `lv` is drawn from, or null
@@ -255,10 +262,11 @@ function jobFor(clip: ClipState, src: Source, lv: number, k: number, H: number, 
   const mirror = clip.reversed ? src.frames : null;
   const plain = clip.fadeIn === 0 && clip.fadeOut === 0 && clip.envelope.length === 0;
   const gain = dbToGain(clip.gainDb);
+  const slope = slopeOf(clip);
   const gs = new Float32Array(n);
   for (let i = 0; i < n; i++) {
     const rc = (b0 + i + 0.5) * per;
-    gs[i] = gainAt(clip, gain, plain, mirror === null ? rc : mirror - rc);
+    gs[i] = gainAt(clip, gain, plain, mirror === null ? rc : mirror - rc, slope);
   }
   return { lv, h: H, dpr, d, gs, fill: alpha("--edge", 0.2), body: alpha("--edge", 0.8), over: token("--danger") };
 }
@@ -610,6 +618,7 @@ function drawSamples(
   const plain = clip.fadeIn === 0 && clip.fadeOut === 0 && clip.envelope.length === 0;
   const gain = dbToGain(clip.gainDb);
   const mirror = clip.reversed ? src.frames : null;
+  const slope = slopeOf(clip);
   const pts = new Float32Array(2 * n);
   const over: number[] = [];
   for (let i = 0; i < n; i++) {
@@ -618,7 +627,7 @@ function drawSamples(
     // larger magnitude keeps a stereo file's shape.
     const v = -d[2 * i] > d[2 * i + 1] ? d[2 * i] : d[2 * i + 1];
     // A sample sits at its frame's start (reversed, its end).
-    const g = v * gainAt(clip, gain, plain, mirror === null ? r : mirror - 1 - r);
+    const g = v * gainAt(clip, gain, plain, mirror === null ? r : mirror - 1 - r, slope);
     const px = mirror === null ? xOf(r) : xOf(r + 1);
     if (Math.abs(g) > 1) over.push(Math.round(px));
     pts[2 * i] = px;

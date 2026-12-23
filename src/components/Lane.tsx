@@ -1,15 +1,17 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
-import { type ClipState, type EnvPoint, type FadeCurve, type TrackState } from "@/lib/api";
+import { type ClipState, type FadeCurve, type TrackState } from "@/lib/api";
+import { curveEnv, type CurvePoint, envCurve, envelopeAt, envSlope, shiftEnvelope } from "@/lib/automation";
 import { startDrag } from "@/lib/drag";
 import { locateSource } from "@/lib/actions";
-import { clamp, envelopeAt, fadeShape, fmtDb, fmtMs, MAX_GAIN_DB, fmtPitch, fmtStretch, maxLen, shiftEnvelope, srcAt, stem } from "@/lib/format";
+import { clamp, fadeShape, fmtDb, fmtMs, MAX_GAIN_DB, fmtPitch, fmtStretch, maxLen, srcAt, stem } from "@/lib/format";
 import { ENV_MAX, envY, trackColor } from "@/lib/timeline";
 import { usePeaks } from "@/lib/peak-cache";
 import { onWaveReady, paintWave, type WaveSource } from "@/lib/wave-tiles";
 import { MIN_LEN, snapStep, useSession, type View } from "@/stores/session-store";
 import { snapTo } from "@/lib/grid";
-import { CANVAS_STEP, dragClips, EDGE, fitCanvas, shade, SNAP_PX, snapPoints, startMarquee, TITLE_H } from "@/lib/clip-drag";
+import { CANVAS_STEP, dragClips, EDGE, fitCanvas, shade, SNAP_PX, snapPoints, startMarquee, strokeCurve, TITLE_H } from "@/lib/clip-drag";
 import { useLaneSize } from "@/lib/lane-size";
+import { useCurve } from "@/lib/use-curve";
 import { Knob } from "@/ui/Knob";
 import { Grid } from "./Grid";
 import { Playhead } from "./Playhead";
@@ -17,8 +19,6 @@ import { alpha, KNOB } from "@/ui/tokens";
 
 /** Side of a fade handle's square, px. */
 const FH = 7;
-/** The envelope line takes clicks this many pixels either side of it. */
-const ENV_BAND = 4;
 /** Stretch range, as in `dawg_core::stretch`. */
 const MIN_STRETCH = 0.25;
 const MAX_STRETCH = 4;
@@ -47,6 +47,7 @@ function drawClip(
   fpp: number,
   ws: WaveSource,
   showEnv: boolean,
+  slope: number,
   again: () => void,
 ) {
   const x = fitCanvas(canvas, Math.ceil(w / CANVAS_STEP) * CANVAS_STEP, h);
@@ -84,16 +85,10 @@ function drawClip(
 
   // The envelope line.
   if (showEnv) {
-    x.strokeStyle = alpha("--edge", 0.88);
-    x.lineWidth = 1.5;
-    x.beginPath();
-    for (let i = 0; i <= w; i += 2) {
-      const rel = clamp(f0 + i * fpp - clip.start, 0, clip.len - 1);
-      const y = envY(envelopeAt(clip.envelope, srcAt(clip, rel)), h);
-      if (i === 0) x.moveTo(i, y);
-      else x.lineTo(i, y);
-    }
-    x.stroke();
+    const rel = (i: number) => clamp(f0 + i * fpp - clip.start, 0, clip.len - 1);
+    const y = (i: number) => envY(envelopeAt(clip.envelope, clip.offset + rel(i) / clip.stretch, slope), h);
+    const corners = clip.envelope.map((p) => px(clip.start + (p.at - clip.offset) * clip.stretch)).filter((i) => i > cx0 && i < cx1);
+    strokeCurve(x, w, y, corners, alpha("--edge", 0.88));
   }
 }
 
@@ -161,6 +156,7 @@ export function ClipView({ clip, track, color, height, view, width, selected, to
   const w = Math.max(0, Math.round(right - left));
   const f0 = view.start + left * view.fpp;
   const waveH = Math.max(8, height - TITLE_H - 5);
+  const slope = envSlope(clip.stretch, rate);
   const tab = useSession((s) => s.activeTab);
   const rev = useSession((s) => s.fileRev);
   const audioFrames = useSession((s) => s.session?.sources.find((x) => x.id === clip.source)?.frames ?? 0);
@@ -176,66 +172,54 @@ export function ClipView({ clip, track, color, height, view, width, selected, to
     paint.current = () => {
       if (!canvas.current || w <= 0) return;
       const ws: WaveSource = { tab, id: clip.source, rev, frames: missing ? 0 : audioFrames };
-      drawClip(canvas.current, w, waveH, clip, f0, view.fpp, ws, envEdit || clip.envelope.length > 0, again);
+      drawClip(canvas.current, w, waveH, clip, f0, view.fpp, ws, envEdit || clip.envelope.length > 0, slope, again);
     };
     paint.current();
-  }, [w, waveH, clip, f0, view.fpp, envEdit, tab, rev, audioFrames, missing, again]);
+  }, [w, waveH, clip, f0, view.fpp, envEdit, slope, tab, rev, audioFrames, missing, again]);
+
+  const store = useSession.getState;
+  const envelope = (pts: CurvePoint[]) => ({ type: "set_envelope", clip: clip.id, points: curveEnv(pts) }) as const;
+  const db = (g: number) => fmtDb(20 * Math.log10(Math.max(g, 1e-6)));
+  const hint =
+    "Drag to move (the selection moves together, onto other tracks too; snaps to clip edges, 0 and the playhead, Alt skips) · Ctrl+click or Shift+click adds to the selection · click the line to add an envelope point · right-click for the clip menu (Delete is there, or press Del) · Shift+drag slips the audio inside the clip · Ctrl+B duplicates";
+  const curve = useCurve({
+    clip: clip.id,
+    start: clip.start,
+    offset: clip.offset,
+    stretch: clip.stretch,
+    end: srcAt(clip, clip.len - 1),
+    points: envCurve(clip.envelope),
+    top: ENV_MAX,
+    rest: 1,
+    slope,
+    body,
+    left,
+    w,
+    h: waveH,
+    // As `envY`.
+    pad: 1,
+    view,
+    toFrame,
+    editing: envEdit,
+    selected,
+    text: db,
+    hint,
+    pointHint: (g) => `Envelope ${db(g)} · drag to move (snaps to the grid and 0 dB, Alt skips both) · right-click deletes · double-click for 0 dB`,
+    draft: (next) => {
+      const cmd = envelope(next);
+      store().drag(cmd, { kind: "clip", track: track.id, clip: { ...clip, envelope: cmd.points } });
+    },
+    save: (next) => store().apply(envelope(next)),
+    remove: (i) => void store().apply(envelope(envCurve(clip.envelope).filter((_, k) => k !== i))),
+  });
 
   if (w <= 0) return null;
-  const store = useSession.getState;
-
-  /** y of the envelope at a pointer x, in px from the top of the wave area. */
-  const envYAt = (clientX: number) => {
-    const rel = clamp(toFrame(clientX) - clip.start, 0, clip.len - 1);
-    return envY(envelopeAt(clip.envelope, srcAt(clip, rel)), waveH);
-  };
-
-  /** Drag envelope point `i` of `pts` (already holding the new point, if
-   * one was just added). */
-  const dragPoint = (e: React.PointerEvent | PointerEvent, pts: EnvPoint[], i: number, added: boolean) => {
-    const c0 = clip;
-    const top = body.current!.getBoundingClientRect().top + TITLE_H;
-    const lo = Math.max(c0.offset, i > 0 ? pts[i - 1].at + 1 : 0);
-    const hi = Math.min(srcAt(c0, c0.len - 1), i < pts.length - 1 ? pts[i + 1].at - 1 : Infinity);
-    const send = (p: EnvPoint) => {
-      const next = pts.slice();
-      next[i] = p;
-      store().drag({ type: "set_envelope", clip: c0.id, points: next }, { kind: "clip", track: track.id, clip: { ...c0, envelope: next } });
-    };
-    if (added) send(pts[i]);
-    startDrag(e, {
-      move: (_dx, _dy, ev) => {
-        const at = Math.round(clamp(c0.offset + (toFrame(ev.clientX) - c0.start) / c0.stretch, lo, hi));
-        let gain = clamp((1 - (ev.clientY - top - 1) / (waveH - 2)) * ENV_MAX, 0, ENV_MAX);
-        if (!ev.altKey && Math.abs(gain - 1) < 0.04) gain = 1;
-        send({ at, gain });
-      },
-      end: () => void store().commit(),
-    });
-  };
 
   const onBody = (e: React.PointerEvent) => {
     if (e.button === 2) return;
     const ctrl = e.ctrlKey || e.metaKey;
-    const r = body.current!.getBoundingClientRect();
-    const y = e.clientY - r.top - TITLE_H;
     // The envelope line: click adds a point and drags it.
-    if (envEdit && !ctrl && y >= 0 && Math.abs(y - envYAt(e.clientX)) <= ENV_BAND) {
-      const at = srcAt(clip, Math.round(clamp(toFrame(e.clientX) - clip.start, 0, clip.len - 1)));
-      const g = envelopeAt(clip.envelope, at);
-      let pts = clip.envelope.filter((p) => p.at !== at);
-      if (!pts.length) {
-        // A fresh envelope starts flat across the clip.
-        const first = clip.offset;
-        const last = srcAt(clip, clip.len - 1);
-        pts = [{ at: first, gain: g }, { at: last, gain: g }].filter((p) => p.at !== at);
-      }
-      pts.push({ at, gain: g });
-      pts.sort((a, b) => a.at - b.at);
-      store().select(clip.id);
-      dragPoint(e, pts, pts.findIndex((p) => p.at === at), true);
-      return;
-    }
+    if (!ctrl && !(e.target as HTMLElement).closest(".ct") && curve.press(e)) return;
     const c0 = clip;
     if (e.shiftKey && !ctrl) {
       // Shift+drag slips the audio inside the clip: same place and length,
@@ -267,15 +251,6 @@ export function ClipView({ clip, track, color, height, view, width, selected, to
     dragClips(e, { id: c0.id, start: c0.start, len: c0.len, track: track.id });
   };
 
-  /** The cursor names what a press would do, as in the mockup. */
-  const onHover = (e: React.PointerEvent) => {
-    const el = body.current;
-    if (!el || e.buttons || e.target !== el) return;
-    const y = e.clientY - el.getBoundingClientRect().top - TITLE_H;
-    const onLine = envEdit && y >= 0 && Math.abs(y - envYAt(e.clientX)) <= ENV_BAND;
-    el.style.cursor = onLine ? "crosshair" : "";
-  };
-
   const onEdge = (side: "l" | "r") => (e: React.PointerEvent) => {
     const c0 = clip;
     store().select(c0.id);
@@ -297,7 +272,7 @@ export function ClipView({ clip, track, color, height, view, width, selected, to
           const offset = Math.max(0, c0.offset + Math.round(shift / c0.stretch));
           // The envelope moves with the left edge, so it keeps its place in
           // the clip and every point stays on it to grab.
-          const envelope = shiftEnvelope(c0.envelope, offset - c0.offset, sourceFrames);
+          const envelope = shiftEnvelope(c0.envelope, offset - c0.offset, sourceFrames, slope);
           next = { ...c0, start, offset, envelope, len: Math.min(c0.len - shift, maxLen(c0, offset, sourceFrames)) };
         } else {
           next = { ...c0, len: clamp(c0.len + d, MIN_LEN, maxLen(c0, c0.offset, sourceFrames)) };
@@ -388,11 +363,6 @@ export function ClipView({ clip, track, color, height, view, width, selected, to
   // fade out starts, so the squares can touch but never swap sides.
   const fadeInX = clamp(px(clip.start + clip.fadeIn) - left - FH, 0, Math.max(0, w - 2 * FH));
   const fadeOutX = clamp(px(clip.start + clip.len - clip.fadeOut) - left, fadeInX + FH, Math.max(fadeInX + FH, w - FH));
-  const points = envEdit
-    ? clip.envelope
-        .map((p, i) => ({ p, i, x: px(clip.start + (p.at - clip.offset) * clip.stretch) - left }))
-        .filter(({ p }) => p.at >= clip.offset && p.at <= srcAt(clip, clip.len - 1))
-    : [];
 
   return (
     <div
@@ -401,12 +371,12 @@ export function ClipView({ clip, track, color, height, view, width, selected, to
       style={{ left, width: w, ["--c" as string]: color, background: shade(color, 0.71) }}
       data-clip={clip.id}
       onPointerDown={onBody}
-      onPointerMove={onHover}
+      onPointerMove={curve.hover}
       onContextMenu={(e) => {
         e.preventDefault();
         store().openClipPanel(clip.id, e.clientX, e.clientY);
       }}
-      data-hint="Drag to move (the selection moves together, onto other tracks too; snaps to clip edges, 0 and the playhead, Alt skips) · Ctrl+click or Shift+click adds to the selection · click the line to add an envelope point · right-click for the clip menu (Delete is there, or press Del) · Shift+drag slips the audio inside the clip · Ctrl+B duplicates"
+      data-hint={hint}
     >
       <div
         className="ct"
@@ -446,6 +416,7 @@ export function ClipView({ clip, track, color, height, view, width, selected, to
       <div className="clipcv" style={{ width: w, height: waveH }}>
         <canvas ref={canvas} />
       </div>
+      {curve.handles}
       {x0 >= -EDGE && <div className="edge l" onPointerDown={onEdge("l")} data-hint="Drag to trim the start · snaps to the grid, hold Alt for free" />}
       {x1 <= width + EDGE && <div className="edge r" onPointerDown={onEdge("r")} data-hint="Drag to trim the end · snaps to the grid, hold Alt for free" />}
       <div
@@ -498,32 +469,9 @@ export function ClipView({ clip, track, color, height, view, width, selected, to
           />
         </>
       )}
-      {points.map(({ p, i, x }) => (
-        <div
-          key={i}
-          className="ep"
-          style={{ left: clamp(x, 3, w - 3), top: TITLE_H + envY(p.gain, waveH) }}
-          onPointerDown={(e) => {
-            if (e.button !== 0) return;
-            store().select(clip.id);
-            dragPoint(e, clip.envelope, i, false);
-          }}
-          onContextMenu={(e) => {
-            e.preventDefault();
-            e.stopPropagation();
-            void store().apply({ type: "set_envelope", clip: clip.id, points: clip.envelope.filter((_, k) => k !== i) });
-          }}
-          onDoubleClick={() =>
-            void store().apply({
-              type: "set_envelope",
-              clip: clip.id,
-              points: clip.envelope.map((q, k) => (k === i ? { ...q, gain: 1 } : q)),
-            })
-          }
-          data-hint={`Envelope ${fmtDb(20 * Math.log10(Math.max(p.gain, 1e-6)))} · drag to move (Alt skips the 0 dB snap) · right-click deletes · double-click for 0 dB`}
-        />
-      ))}
+      {curve.dots}
       {w > 60 && height > 60 && <GainReadout clip={clip} track={track.id} className="gh" />}
+      {curve.menu}
     </div>
   );
 }

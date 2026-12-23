@@ -43,6 +43,23 @@ export function fitCanvas(canvas: HTMLCanvasElement, w: number, h: number) {
   return x;
 }
 
+/** Traces a clip's curve from 0 to `w` px and strokes it, leaving its path
+ * to be filled. `y` is the line's height at a px; `corners` are its points'. */
+export function strokeCurve(x: CanvasRenderingContext2D, w: number, y: (px: number) => number, corners: number[], color: string) {
+  x.beginPath();
+  let k = 0;
+  x.moveTo(0, y(0));
+  for (let i = 1; i <= w; i++) {
+    // Points between two columns are corners of the line too.
+    for (; k < corners.length && corners[k] < i; k++) if (corners[k] > 0) x.lineTo(corners[k], y(corners[k]));
+    x.lineTo(i, y(i));
+  }
+  x.strokeStyle = color;
+  x.lineWidth = 1.5;
+  x.lineJoin = "round";
+  x.stroke();
+}
+
 /** Timeline frames worth snapping to: 0, the playhead and the edges of every
  * clip not being moved. */
 export function snapPoints(exclude: number[]): number[] {

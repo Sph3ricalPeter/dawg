@@ -1097,7 +1097,7 @@ body.rsizing * {
   border: 1.3px solid var(--edge);
   background: color-mix(in srgb, var(--white) 60%, transparent);
   cursor: move;
-  z-index: 2;
+  z-index: 4;
 }
 .clip.sel .ep {
   background: var(--white);
@@ -1132,13 +1132,10 @@ body.rsizing * {
   text-overflow: ellipsis;
   font-weight: var(--fw-semi);
 }
-/* An automation clip: hollow points, filled while it's selected, and a dot
-   on each segment that bends it. A point wins over the trim zones, those
-   over the title, and the title over a handle. */
+/* An automation clip: hollow points, filled while it's selected. */
 .clip.auto .ep {
   background: var(--bg-0);
   border-color: var(--env);
-  z-index: 3;
 }
 .clip.auto.sel .ep {
   background: var(--env);
@@ -1147,14 +1144,14 @@ body.rsizing * {
   background: var(--auto);
   box-shadow: 0 0 0 1px var(--env);
 }
-.clip.auto .edge {
-  z-index: 2;
-}
-.clip.auto .ct {
+/* The dot on each segment of a curve that bends it. What's under the mouse:
+   a point, then the fade handles, the gain and trim zones, the title, and
+   last a dot. */
+.clip .ct {
   position: relative;
   z-index: 1;
 }
-.clip.auto .th2 {
+.clip .th2 {
   position: absolute;
   width: 11px;
   height: 11px;
@@ -1163,14 +1160,20 @@ body.rsizing * {
   place-items: center;
   cursor: ns-resize;
 }
-.clip.auto .th2::before {
+.clip .th2::before {
   content: "";
   width: 5px;
   height: 5px;
   border-radius: var(--r-round);
-  background: var(--auto);
+  background: var(--edge);
+  /* Seen over the waveform too. */
+  box-shadow: 0 0 0 1px var(--c);
 }
-.clip.auto .th2:hover::before {
+.clip.auto .th2::before {
+  background: var(--auto);
+  box-shadow: none;
+}
+.clip .th2:hover::before {
   transform: scale(1.4);
 }
 /* A project's file that wasn't found, as in the UX spec: hatched red, with
@@ -1219,6 +1222,7 @@ body.rsizing * {
 }
 .clip .gh {
   position: absolute;
+  z-index: 2;
   left: 50%;
   bottom: 4px;
   transform: translateX(-50%);
@@ -1251,6 +1255,7 @@ body.rsizing * {
   width: 6px;
   pointer-events: auto;
   cursor: ew-resize;
+  z-index: 2;
 }
 .clip .edge.l {
   left: 0;

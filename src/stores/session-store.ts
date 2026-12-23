@@ -15,8 +15,8 @@ import {
   type Target,
   type TrackState,
 } from "@/lib/api";
-import { targetKey } from "@/lib/automation";
-import { clamp, shiftEnvelope, srcAt } from "@/lib/format";
+import { envSlope, shiftEnvelope, targetKey } from "@/lib/automation";
+import { clamp, srcAt } from "@/lib/format";
 import { Clock } from "@/lib/frame-loop";
 import { SNAPS, snapFrames, type Snap, type Units } from "@/lib/grid";
 import { choice, setSetting, setting } from "@/lib/settings";
@@ -955,7 +955,7 @@ export const useSession = create<SessionStore>((set, get) => ({
         // As with dragging the left edge, the envelope moves with the cut.
         if (offset !== c.offset && c.envelope.length) {
           const frames = session.sources.find((x) => x.id === c.source)?.frames ?? offset + e - s;
-          commands.push({ type: "set_envelope", clip: c.id, points: shiftEnvelope(c.envelope, offset - c.offset, frames) });
+          commands.push({ type: "set_envelope", clip: c.id, points: shiftEnvelope(c.envelope, offset - c.offset, frames, envSlope(c.stretch, session.rate)) });
         }
       }
     }

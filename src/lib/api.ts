@@ -9,10 +9,18 @@ export interface WavFormat {
   float: boolean;
 }
 
-/** Mirrors `dawg_core::EnvPoint`: a source frame and a linear gain (0 to 1.25). */
+/** Mirrors `dawg_core::EnvPoint`: a source frame, a linear gain (0 to 1.25)
+ * and, as an `AutoPoint`, the segment after it; what is left out is a
+ * straight line's. */
 export interface EnvPoint {
   at: number;
   gain: number;
+  tension?: number;
+  shape?: AutoShape;
+  steps?: number;
+  /** A hold or stairs turned around with its clip: it jumps at the start of
+   * each step. */
+  mirrored?: boolean;
 }
 
 /** Mirrors `dawg_core::session::ClipState`. Frames throughout. */

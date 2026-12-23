@@ -1,13 +1,18 @@
 /**
  * Automation as the engine works it out (`dawg_core::automation`): the
- * curve, what a control's value is at a frame, and how a control's travel
- * maps to its real units. Pure functions of plain data, so the frame loop
+ * curve (clip volume envelopes' too), what a control's value is at a frame,
+ * and how a control's travel maps to its real units. Pure functions of plain data, so the frame loop
  * and canvases call them freely and `tests/automation.test.ts` checks them
  * against the engine's own values. Keep it free of `@/` imports: the test
  * runs in bare Node.
  */
 
-import type { AutoClipState, AutoLaneState, AutoPoint, AutoShape, ControlInfo, Target } from "./api";
+import type { AutoClipState, AutoLaneState, AutoPoint, AutoShape, ControlInfo, EnvPoint, Target } from "./api";
+
+/** A point of either kind of curve: `value` is travel on an automation clip
+ * and linear gain on a clip's volume envelope, whose holds and stairs can
+ * also be `mirrored`. */
+export type CurvePoint = AutoPoint & Pick<EnvPoint, "mirrored">;
 
 /** As `automation::{JUMP_SECONDS, TENSION, MIN_STEPS, MAX_STEPS}`. */
 const JUMP_SECONDS = 0.02;
@@ -42,7 +47,7 @@ function jump(into: number, whole: number, slope: number): number {
 }
 
 /** Points at or before `x`. */
-function reached(points: AutoPoint[], x: number): number {
+function reached(points: CurvePoint[], x: number): number {
   let lo = 0;
   let hi = points.length;
   while (lo < hi) {
@@ -53,9 +58,9 @@ function reached(points: AutoPoint[], x: number): number {
   return lo;
 }
 
-/** `automation::curve_at`: the curve at `x` frames from its start, as
- * travel. `slope` is `jumpFrames` at the project's rate. */
-export function curveAt(points: AutoPoint[], x: number, slope: number): number {
+/** `automation::curve_at`: the curve at `x` frames from its start. `slope`
+ * is `jumpFrames` at the project's rate (`envSlope` for an envelope). */
+export function curveAt(points: CurvePoint[], x: number, slope: number): number {
   const k = reached(points, x);
   if (k === points.length) return points.length ? points[k - 1].value : NaN;
   const b = points[k];
@@ -63,29 +68,83 @@ export function curveAt(points: AutoPoint[], x: number, slope: number): number {
   const a = points[k - 1];
   const len = b.at - a.at;
   const into = x - a.at;
+  const y = a.mirrored ? 1 - rise(a, len - into, len, slope) : rise(a, into, len, slope);
+  return a.value + (b.value - a.value) * y;
+}
+
+/** `automation::rise`: how far the segment after `a`, `len` frames long, has
+ * come (0 to 1) `into` frames in. */
+function rise(a: CurvePoint, into: number, len: number, slope: number): number {
   const t = into / len;
-  let y: number;
   switch (a.shape) {
     case "curve":
-      y = bend(t, a.tension);
-      break;
+      return bend(t, a.tension);
     case "s": {
-      const s = (3 * 4 ** a.tension) / TENSION;
-      y = t < 0.5 ? 0.5 * bend(2 * t, s) : 1 - 0.5 * bend(2 - 2 * t, s);
-      break;
+      const s = sBend(a.tension);
+      return t < 0.5 ? 0.5 * bend(2 * t, s) : 1 - 0.5 * bend(2 - 2 * t, s);
     }
     case "hold":
-      y = jump(into, len, Math.min(slope, len));
-      break;
+      return jump(into, len, Math.min(slope, len));
     case "stairs": {
       const n = clamp(a.steps, MIN_STEPS, MAX_STEPS);
       const tread = len / n;
       const at = Math.min(Math.floor(into / tread), n - 1);
-      y = (at + jump(into - at * tread, tread, Math.min(slope, tread / 2))) / n;
-      break;
+      return (at + jump(into - at * tread, tread, Math.min(slope, tread / 2))) / n;
     }
   }
-  return a.value + (b.value - a.value) * y;
+}
+
+/** The tension of an S's first half, as a curve; its second has the
+ * opposite. */
+const sBend = (tension: number) => (3 * 4 ** tension) / TENSION;
+
+/* ---- Clip volume envelopes ---- */
+
+/** The slope of an envelope's jumps, in source frames: as long as
+ * automation's once the clip plays at `stretch`. */
+export function envSlope(stretch: number, rate: number): number {
+  return jumpFrames(rate) / stretch;
+}
+
+const curves = new WeakMap<EnvPoint[], CurvePoint[]>();
+
+/** An envelope's points as the curve tools take them. */
+export function envCurve(env: EnvPoint[]): CurvePoint[] {
+  let c = curves.get(env);
+  if (!c) {
+    c = env.map((p) => ({ at: p.at, value: p.gain, tension: p.tension ?? 0, shape: p.shape ?? "curve", steps: p.steps ?? 4, mirrored: p.mirrored }));
+    curves.set(env, c);
+  }
+  return c;
+}
+
+/** And back, without what a straight line leaves out. */
+export function curveEnv(points: CurvePoint[]): EnvPoint[] {
+  return points.map((p) => ({
+    at: p.at,
+    gain: p.value,
+    ...(p.tension ? { tension: p.tension } : {}),
+    ...(p.shape !== "curve" ? { shape: p.shape } : {}),
+    ...(p.steps !== 4 ? { steps: p.steps } : {}),
+    ...(p.mirrored ? { mirrored: true } : {}),
+  }));
+}
+
+/** `Clip::envelope_at`: the gain at source frame `at`. */
+export function envelopeAt(env: EnvPoint[], at: number, slope: number): number {
+  return env.length ? curveAt(envCurve(env), at, slope) : 1;
+}
+
+/** `env` slid by `delta` source frames, kept inside a source of `frames`
+ * frames. A point pushed past either end is cut there, so the line stays
+ * the same up to the edge. */
+export function shiftEnvelope(env: EnvPoint[], delta: number, frames: number, slope: number): EnvPoint[] {
+  if (!env.length || !delta) return env;
+  let moved = envCurve(env).map((p) => ({ ...p, at: p.at + delta }));
+  const end = Math.max(0, frames - 1);
+  if (moved[0].at < 0) moved = cutCurve(moved, 0, slope).points.filter((p) => p.at >= 0);
+  if (moved[moved.length - 1].at > end) moved = cutCurve(moved, end, slope).points.filter((p) => p.at <= end);
+  return curveEnv(moved);
 }
 
 /* ---- What a control's value is ---- */
@@ -217,16 +276,17 @@ export function trimmed(c: AutoClipState, start: number, end: number, others: Au
 /** `points` with one more at `at`, on the curve, and its place in them. A
  * cut `curve` or `hold` keeps its line; an S or stairs carry on in both
  * halves. */
-export function withPoint(points: AutoPoint[], at: number, slope: number): { points: AutoPoint[]; index: number } {
+export function withPoint(points: CurvePoint[], at: number, slope: number): { points: CurvePoint[]; index: number } {
   const same = points.findIndex((p) => p.at === at);
   if (same >= 0) return { points, index: same };
   const k = reached(points, at);
   const next = points.slice();
-  const p: AutoPoint = { at, value: curveAt(points, at, slope), tension: 0, shape: "curve", steps: 4 };
+  const p: CurvePoint = { at, value: curveAt(points, at, slope), tension: 0, shape: "curve", steps: 4 };
   if (k > 0 && k < points.length) {
     const a = points[k - 1];
     const t = (at - a.at) / (points[k].at - a.at);
     p.shape = a.shape;
+    p.mirrored = a.mirrored;
     p.steps = a.steps;
     p.tension = a.tension;
     if (a.shape === "curve") {
@@ -243,11 +303,102 @@ export function withPoint(points: AutoPoint[], at: number, slope: number): { poi
   return { points: next, index: k };
 }
 
+/** `withPoint` that keeps the line as it is whatever the shape, by the
+ * points it takes: an S becomes its two halves, and the stair or the jump
+ * the cut lands in comes away on its own. */
+export function cutCurve(points: CurvePoint[], at: number, slope: number): { points: CurvePoint[]; index: number } {
+  const k = reached(points, at);
+  if (k === 0 || k === points.length || points[k - 1].at === at) return withPoint(points, at, slope);
+  const a = points[k - 1];
+  const b = points[k];
+  const len = b.at - a.at;
+  /** The curve's own value `into` frames after `a`, starting `seg`. */
+  const on = (into: number, value: number, seg: Partial<CurvePoint>): CurvePoint => ({ ...a, mirrored: undefined, ...seg, at: a.at + into, value });
+  let parts: CurvePoint[] = [a];
+  if (a.shape === "s" && len > 1) {
+    const s = sBend(a.tension);
+    parts = [on(0, a.value, { shape: "curve", tension: s }), on(Math.round(len / 2), (a.value + b.value) / 2, { shape: "curve", tension: -s })];
+  } else if (a.shape === "stairs" && len / a.steps > 1) {
+    const n = a.steps;
+    const i = clamp(Math.floor(((at - a.at) / len) * n), 0, n - 1);
+    parts = [
+      [0, i],
+      [i, i + 1],
+      [i + 1, n],
+    ].flatMap(([from, to]) => {
+      const steps = to - from;
+      if (!steps) return [];
+      const seg: Partial<CurvePoint> = steps === 1 ? { shape: "hold", steps: 4 } : { shape: "stairs", steps };
+      return [on(Math.round((from * len) / n), a.value + ((b.value - a.value) * from) / n, { ...seg, mirrored: a.mirrored })];
+    });
+  }
+  let next = [...points.slice(0, k - 1), ...parts, ...points.slice(k)];
+  const j = reached(next, at);
+  const h = next[j - 1];
+  const e = next[j];
+  if (h.shape === "hold" && h.at !== at) {
+    // Inside a jump's slope, the slope is a line of its own.
+    const steep = Math.round(Math.min(slope, a.shape === "stairs" ? (e.at - h.at) / 2 : e.at - h.at));
+    const from = h.mirrored ? h.at : e.at - steep;
+    if (at > from && at < from + steep) {
+      const line = { tension: 0, shape: "curve", mirrored: undefined } as const;
+      next = [
+        ...next.slice(0, j - 1),
+        ...(!h.mirrored && from > h.at ? [h] : []),
+        { ...h, ...line, at: from },
+        ...(h.mirrored && from + steep < e.at ? [{ ...h, at: from + steep, value: e.value }] : []),
+        ...next.slice(j),
+      ];
+    }
+  }
+  return withPoint(next, at, slope);
+}
+
+/** How far each side of a stretch's edge its two corner points sit. */
+const CORNER_SECONDS = 0.003;
+
+/** `points` ready for the stretch from `a` to `b` to be moved as a block:
+ * with corners just inside each edge and, where the curve goes on past it,
+ * just outside, so that only a short slope there gives. A point already at
+ * an edge is the corner outside. `lo` and `hi` are the ends of what shows
+ * of the curve, and `rate` its frames a second. The points `from` to `to`
+ * are the ones to move; null when the stretch is too short. */
+export function stretchOf(
+  points: CurvePoint[],
+  a: number,
+  b: number,
+  { lo, hi, rate, slope }: { lo: number; hi: number; rate: number; slope: number },
+): { points: CurvePoint[]; from: number; to: number } | null {
+  const left = Math.round(Math.max(a, lo));
+  const right = Math.round(Math.min(b, hi));
+  if (right - left < 4) return null;
+  const gap = clamp(Math.round(CORNER_SECONDS * rate), 1, Math.floor((right - left) / 4));
+  const inner = [left > lo ? left + gap : lo, right < hi ? right - gap : hi];
+  let next = points;
+  const add = (at: number) => {
+    next = cutCurve(next, at, slope).points;
+  };
+  add(inner[0]);
+  add(inner[1]);
+  if (left > lo && !next.some((p) => p.at >= left - gap && p.at < inner[0])) add(Math.max(lo, left - gap));
+  if (right < hi && !next.some((p) => p.at > inner[1] && p.at <= right + gap)) add(Math.min(hi, right + gap));
+  const from = next.findIndex((p) => p.at >= inner[0]);
+  const to = next.findLastIndex((p) => p.at <= inner[1]);
+  const straight = (p: CurvePoint): CurvePoint => ({ ...p, tension: 0, shape: "curve", mirrored: undefined });
+  next = next.map((p, i) => ((i === from - 1 && left > lo) || (i === to && right < hi) ? straight(p) : p));
+  return { points: next, from, to };
+}
+
+/** The points of a stretch moved by `d`, each no further than 0 and `top`. */
+export function moveStretch(s: { points: CurvePoint[]; from: number; to: number }, d: number, top: number): CurvePoint[] {
+  return s.points.map((p, i) => (i >= s.from && i <= s.to ? { ...p, value: clamp(p.value + d, 0, top) } : p));
+}
+
 /** The segment after point `i`, bent by its handle: `dy` px up from where
- * the drag found it, on a clip whose full travel is `h` px. The handle of a
+ * the drag found it, on a curve where a value of 1 is `h` px high. The handle of a
  * `curve` stays under the mouse; an S gets harder and stairs get more
  * steps going up. */
-export function bent(points: AutoPoint[], i: number, dy: number, h: number): AutoPoint {
+export function bent(points: CurvePoint[], i: number, dy: number, h: number): CurvePoint {
   const a = points[i];
   const b = points[i + 1];
   switch (a.shape) {
