@@ -56,7 +56,21 @@ export interface EqBand {
 }
 
 /** Mirrors `dawg_core::device::DeviceKind`. */
-export type DeviceKind = "eq" | "compressor" | "limiter" | "reverb" | "delay" | "utility";
+export type DeviceKind = "eq" | "filter" | "compressor" | "limiter" | "reverb" | "delay" | "utility";
+
+/** Mirrors `dawg_core::device::FilterType`. */
+export type FilterType = "low_pass" | "high_pass" | "band_pass" | "notch";
+
+/** Mirrors `dawg_core::device::FilterParams`. */
+export interface FilterParams {
+  type: FilterType;
+  /** A low pass at 20000 and a high pass at 20 change nothing. */
+  cutoffHz: number;
+  /** Resonance, 0.5 to 12; 0.71 has no peak. */
+  q: number;
+  /** dB per octave: 12 or 24. */
+  slope: number;
+}
 
 /** Mirrors `dawg_core::device::CompParams`. */
 export interface CompParams {
@@ -132,6 +146,7 @@ export interface DelayParams {
  * kind is a line here and a file in `src/devices`. */
 export type DeviceParams =
   | { kind: "eq"; bands: EqBand[] }
+  | ({ kind: "filter" } & FilterParams)
   | ({ kind: "compressor" } & CompParams)
   | ({ kind: "limiter" } & LimiterParams)
   | ({ kind: "reverb" } & ReverbParams)

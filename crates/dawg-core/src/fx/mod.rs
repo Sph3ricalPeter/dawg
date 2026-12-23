@@ -15,6 +15,7 @@ use serde::{de::DeserializeOwned, Serialize};
 pub mod compressor;
 pub mod delay;
 pub mod eq;
+pub mod filter;
 pub mod limiter;
 pub mod reverb;
 pub mod utility;
@@ -124,8 +125,34 @@ pub enum Unit {
     Ratio,
     /// A plain number.
     Number,
+    /// A filter's Q, shown as 0 to 100% of its travel.
+    Resonance,
     /// On or off.
     Flag,
+    /// One of a few named values; the field's number is its place here.
+    Choice(&'static [Choice]),
+}
+
+impl Unit {
+    /// Whether it is switched rather than turned: a flag or a choice.
+    pub fn switched(self) -> bool {
+        matches!(self, Unit::Flag | Unit::Choice(_))
+    }
+}
+
+/// One value of a [`Unit::Choice`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Choice {
+    /// As the params' JSON has it: `"low_pass"`, quotes included, or `12`.
+    pub json: &'static str,
+    /// As the UI names it: "Low pass".
+    pub name: &'static str,
+}
+
+impl Choice {
+    pub const fn new(json: &'static str, name: &'static str) -> Self {
+        Self { json, name }
+    }
 }
 
 /// One setting of an effect: its name, range and how to reach it in the
@@ -187,7 +214,7 @@ pub trait Fx: Send + Sized + 'static {
     const ICON: &'static str = "edit";
     /// Whether it has a second input ("Input from": a sidechain).
     const SIDECHAIN: bool = false;
-    /// The numeric and on/off settings.
+    /// The numeric, on/off and choice settings.
     const FIELDS: &'static [Field<Self::Params>];
 
     /// The settings with every value in range. By default, each field

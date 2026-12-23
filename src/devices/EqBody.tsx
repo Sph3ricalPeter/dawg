@@ -9,7 +9,6 @@ import {
   bandResponse,
   clampBand,
   fmtHz,
-  fmtHzShort,
   hasGain,
   isCut,
   KIND_NAMES,
@@ -29,23 +28,10 @@ import { useSession } from "@/stores/session-store";
 import { type Concern, KnobField } from "@/ui/Knob";
 import { alpha, KNOB, token } from "@/ui/tokens";
 import { CloseButton, PowerButton } from "@/ui/Button";
+import { drawGrid, fillCurve, geometry, sizeCanvas, strokeCurve, traceCurve } from "./graph";
 
-const GRID_HZ = [20, 50, 100, 200, 500, 1000, 2000, 5000, 10000, 20000];
 /** Display ranges in dB, as in Pro-Q: the curve's scale, not a limit. */
 const RANGES = [12, 30];
-
-/** The graph's scales: frequency ↔ x across `w` px, log from 10 Hz to
- * `top`; dB ↔ y over `h` px, ±`range` dB. */
-function geometry(w: number, h: number, top: number, range: number) {
-  const l0 = Math.log(MIN_FREQ);
-  const l1 = Math.log(top);
-  return {
-    x: (hz: number) => ((Math.log(hz) - l0) / (l1 - l0)) * w,
-    hz: (x: number) => Math.exp(l0 + (x / w) * (l1 - l0)),
-    y: (db: number) => h / 2 - (db / range) * (h / 2 - 8),
-    dbAt: (py: number) => ((h / 2 - py) / (h / 2 - 8)) * range,
-  };
-}
 
 /** The analyser's scale: 0 dBFS at the top, this many dB below at the
  * bottom. */
@@ -149,39 +135,12 @@ export function EqBody({ device, color, listen }: { device: DeviceState & { kind
     const c = back.current;
     if (!c) return;
     const ax = geometry(size.w, size.h, top, range);
-    const { y } = ax;
-    const dpr = window.devicePixelRatio || 1;
     const { w, h } = size;
-    c.width = Math.round(w * dpr);
-    c.height = Math.round(h * dpr);
-    c.style.width = `${w}px`;
-    c.style.height = `${h}px`;
-    const x = c.getContext("2d");
+    const x = sizeCanvas(c, w, h);
     if (!x) return;
     drawBack.current = () => {
-      x.setTransform(dpr, 0, 0, dpr, 0, 0);
       x.clearRect(0, 0, w, h);
-      // Grid.
-      x.font = `500 10px ${getComputedStyle(c).getPropertyValue("--mono") || "sans-serif"}`;
-      x.textBaseline = "top";
-      for (const hz of GRID_HZ) {
-        if (hz > top) continue;
-        const gx = Math.round(ax.x(hz)) + 0.5;
-        x.fillStyle = token("--line");
-        x.fillRect(gx, 0, 1, h);
-        x.fillStyle = token("--fill-strong");
-        x.fillText(fmtHzShort(hz), gx + 3, h - 12);
-      }
-      const step = range <= 12 ? 6 : 10;
-      for (let db = -range; db <= range; db += step) {
-        const gy = Math.round(y(db)) + 0.5;
-        x.fillStyle = db === 0 ? token("--line-dash") : token("--bg-3");
-        x.fillRect(0, gy, w, 1);
-        if (db !== -range && db !== range) {
-          x.fillStyle = token("--fill-strong");
-          x.fillText(`${db > 0 ? "+" : ""}${db}`, w - 22, gy + 2);
-        }
-      }
+      drawGrid(x, ax, range <= 12 ? 6 : 10);
       // What the channel sounds like after the EQ.
       const spec = an.shown;
       if (spec) {
@@ -211,48 +170,19 @@ export function EqBody({ device, color, listen }: { device: DeviceState & { kind
     const c = canvas.current;
     if (!c) return;
     const ax = geometry(size.w, size.h, top, range);
-    const { y } = ax;
-    const dpr = window.devicePixelRatio || 1;
     const { w, h } = size;
-    c.width = Math.round(w * dpr);
-    c.height = Math.round(h * dpr);
-    c.style.width = `${w}px`;
-    c.style.height = `${h}px`;
-    const x = c.getContext("2d");
+    const x = sizeCanvas(c, w, h);
     if (!x) return;
-    x.setTransform(dpr, 0, 0, dpr, 0, 0);
     x.clearRect(0, 0, w, h);
     // Each band faintly, then the sum.
     const live = off ? [] : bands.filter((b) => b.on);
     const fns = live.map((b) => bandResponse(b, rate));
-    const pts: number[] = [];
-    for (let px = 0; px <= w; px += 2) {
-      const hz = ax.hz(px);
-      pts.push(fns.reduce((sum, f) => sum + f(hz), 0));
-    }
     fns.forEach((f, i) => {
-      const selected = bands.indexOf(live[i]) === sel;
-      x.beginPath();
-      for (let px = 0; px <= w; px += 2) {
-        const py = y(clamp(f(ax.hz(px)), -range * 1.2, range * 1.2));
-        if (px === 0) x.moveTo(px, py);
-        else x.lineTo(px, py);
-      }
-      x.lineTo(w, y(0));
-      x.lineTo(0, y(0));
-      x.closePath();
-      x.fillStyle = selected ? alpha("--white", 0.1) : alpha("--white", 0.04);
-      x.fill();
+      traceCurve(x, ax, f);
+      fillCurve(x, ax, alpha("--white", bands.indexOf(live[i]) === sel ? 0.1 : 0.04));
     });
-    x.beginPath();
-    pts.forEach((db, i) => {
-      const py = y(clamp(db, -range * 1.2, range * 1.2));
-      if (i === 0) x.moveTo(0, py);
-      else x.lineTo(i * 2, py);
-    });
-    x.strokeStyle = off ? token("--text-faint") : color;
-    x.lineWidth = 2;
-    x.stroke();
+    traceCurve(x, ax, (hz) => fns.reduce((sum, f) => sum + f(hz), 0));
+    strokeCurve(x, off ? token("--text-faint") : color);
   }, [bands, off, size, range, rate, sel, color, top]);
 
   const band = bands[sel] ?? null;

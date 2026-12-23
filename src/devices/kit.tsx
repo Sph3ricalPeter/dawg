@@ -24,8 +24,9 @@ export interface ParamDef<K extends string> {
   max: number;
   /** Logarithmic travel (times, ratios). */
   log?: boolean;
-  /** "dB" is a level (signed), "dB span" an amount of decibels. */
-  unit: "dB" | "dB span" | "ms" | "s" | "Hz" | ":1" | "%" | "x%";
+  /** "dB" is a level (signed), "dB span" an amount of decibels, "travel"
+   * how far up the knob is, as a percentage. */
+  unit: "dB" | "dB span" | "ms" | "s" | "Hz" | ":1" | "%" | "x%" | "travel";
   concern: Concern;
   hint: string;
   /** A knob that steps through named values instead of a range. */
@@ -61,6 +62,8 @@ function fmtParam(d: ParamDef<string>, v: number): string {
       return `${Math.round(v * 100)}%`;
     case "x%":
       return `${Math.round(v * 100)}%`;
+    case "travel":
+      return `${Math.round(norm(d, v) * 100)}%`;
   }
 }
 
@@ -71,6 +74,7 @@ function tidy(d: ParamDef<string>, v: number): number {
   if (d.unit === "Hz") return v < 1000 ? Math.round(v) : Math.round(v / 10) * 10;
   if (d.unit === "dB" || d.unit === "dB span") return Math.round(v * 10) / 10;
   if (d.unit === "%" || d.unit === "x%") return Math.round(v * 100) / 100;
+  if (d.unit === "travel") return Math.round(v * 1000) / 1000;
   if (d.unit === "ms") return v < 10 ? Math.round(v * 100) / 100 : Math.round(v);
   return Math.round(v * 10) / 10;
 }
@@ -219,5 +223,46 @@ export function Toggle<P extends DeviceParams>({
     <button className={on ? "on" : ""} onClick={() => set(name as keyof P, !on as P[keyof P], true)} data-hint={hint}>
       {label}
     </button>
+  );
+}
+
+/** One value of a `Choice`. */
+export interface ChoiceOption {
+  v: string | number;
+  label: string;
+  hint: string;
+}
+
+/** A button per value of a param that is one of a few. `change` gives the
+ * other settings that go with a value, if any. */
+export function Choice<P extends DeviceParams>({
+  device,
+  params,
+  name,
+  options,
+  cols = 1,
+  change,
+}: {
+  device: DeviceState;
+  params: P;
+  name: string;
+  options: ChoiceOption[];
+  cols?: 1 | 2;
+  change?: (v: ChoiceOption["v"]) => Partial<P>;
+}) {
+  const now = (params as unknown as Record<string, unknown>)[name];
+  return (
+    <div className={`tgl${cols === 2 ? " c2" : ""}`}>
+      {options.map((o) => (
+        <button
+          key={o.v}
+          className={o.v === now ? "on" : ""}
+          onClick={() => o.v !== now && setDeviceParams(device, { ...params, [name]: o.v, ...change?.(o.v) } as P, false)}
+          data-hint={o.hint}
+        >
+          {o.label}
+        </button>
+      ))}
+    </div>
   );
 }

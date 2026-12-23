@@ -240,3 +240,45 @@ fn ramps_and_eq_crossfades_do_not_allocate() {
         });
     }
 }
+
+#[test]
+fn a_swept_filter_does_not_allocate() {
+    use dawg_core::device::{FilterParams, FilterType};
+    use dawg_core::{Device, DeviceParams};
+
+    let scene = &common::scenes()[0];
+    let with = |shape, cutoff_hz, q, slope| {
+        DeviceParams::Filter(FilterParams {
+            shape,
+            cutoff_hz,
+            q,
+            slope,
+        })
+    };
+    // Out of fully open, swept, a change of type and slope crossfading,
+    // and open again.
+    let steps = [
+        with(FilterType::LowPass, 20_000.0, 0.7, 12),
+        with(FilterType::LowPass, 100.0, 12.0, 12),
+        with(FilterType::HighPass, 9000.0, 3.0, 24),
+        with(FilterType::BandPass, 40.0, 12.0, 24),
+        with(FilterType::Notch, 1000.0, 1.0, 12),
+        with(FilterType::HighPass, 20.0, 1.0, 12),
+    ];
+    let rate = scene.project.sample_rate;
+    let mut project = (*scene.project).clone();
+    project.tracks[0].chain = vec![Device::new(900, steps[0].clone(), rate)];
+    let mut renderer = Renderer::new(std::sync::Arc::new(project.clone()), 0);
+    let mut buf = vec![0.0f32; 128 * OUT_CHANNELS];
+    for step in steps {
+        assert!(project.tracks[0].chain[0].set_params(step.clone(), rate));
+        // Keeps the old snapshot from being freed under the guard.
+        let old = renderer.swap_project(std::sync::Arc::new(project.clone()));
+        assert_no_alloc(&format!("{step:?}"), || {
+            for _ in 0..5 {
+                renderer.process(&mut buf);
+            }
+        });
+        drop(old);
+    }
+}

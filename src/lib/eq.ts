@@ -1,4 +1,4 @@
-import type { BandKind, EqBand } from "./api";
+import type { BandKind, EqBand, FilterType } from "./api";
 
 /** Limits, as in `dawg_core::eq`. */
 export const MAX_BANDS = 12;
@@ -40,10 +40,30 @@ function norm(b0: number, b1: number, b2: number, a0: number, a1: number, a2: nu
   return { b0: b0 / a0, b1: b1 / a0, b2: b2 / a0, a1: a1 / a0, a2: a2 / a0 };
 }
 
+/** A corner's angular frequency, kept clear of Nyquist. */
+function omega(hz: number, rate: number): number {
+  return (2 * Math.PI * Math.min(hz, (rate / 2) * 0.98)) / rate;
+}
+
+/** One second-order pass, band pass or notch at `w0`. */
+function stage(type: FilterType, w0: number, q: number): Biquad {
+  const c = Math.cos(w0);
+  const al = Math.sin(w0) / (2 * q);
+  switch (type) {
+    case "low_pass":
+      return norm((1 - c) / 2, 1 - c, (1 - c) / 2, 1 + al, -2 * c, 1 - al);
+    case "high_pass":
+      return norm((1 + c) / 2, -(1 + c), (1 + c) / 2, 1 + al, -2 * c, 1 - al);
+    case "band_pass":
+      return norm(al, 0, -al, 1 + al, -2 * c, 1 - al);
+    case "notch":
+      return norm(1, -2 * c, 1, 1 + al, -2 * c, 1 - al);
+  }
+}
+
 /** The band's biquads at `rate`, as `EqBand::sections` in dawg-core. */
 function sections(b: EqBand, rate: number): Biquad[] {
-  const f = Math.min(b.freq, (rate / 2) * 0.98);
-  const w0 = (2 * Math.PI * f) / rate;
+  const w0 = omega(b.freq, rate);
   const c = Math.cos(w0);
   const alpha = (q: number) => Math.sin(w0) / (2 * q);
   const A = Math.pow(10, b.gainDb / 40);
@@ -77,14 +97,9 @@ function sections(b: EqBand, rate: number): Biquad[] {
             ),
           ];
     }
-    case "notch": {
-      const al = alpha(b.q);
-      return [norm(1, -2 * c, 1, 1 + al, -2 * c, 1 - al)];
-    }
-    case "band_pass": {
-      const al = alpha(b.q);
-      return [norm(al, 0, -al, 1 + al, -2 * c, 1 - al)];
-    }
+    case "notch":
+    case "band_pass":
+      return [stage(b.kind, w0, b.q)];
     case "low_cut":
     case "high_cut": {
       const high = b.kind === "low_cut";
@@ -98,12 +113,7 @@ function sections(b: EqBand, rate: number): Biquad[] {
       for (let k = 0; k < pairs; k++) {
         let qk = 1 / (2 * Math.sin((Math.PI * (2 * k + 1)) / (2 * order)));
         if (k === 0) qk *= b.q / Math.SQRT1_2;
-        const al = alpha(qk);
-        out.push(
-          high
-            ? norm((1 + c) / 2, -(1 + c), (1 + c) / 2, 1 + al, -2 * c, 1 - al)
-            : norm((1 - c) / 2, 1 - c, (1 - c) / 2, 1 + al, -2 * c, 1 - al),
-        );
+        out.push(stage(high ? "high_pass" : "low_pass", w0, qk));
       }
       return out;
     }
@@ -122,15 +132,29 @@ function magnitude(s: Biquad, w: number): number {
   return Math.sqrt((nr * nr + ni * ni) / (dr * dr + di * di));
 }
 
-/** A band's response, ready to evaluate at any frequency. */
-export function bandResponse(b: EqBand, rate: number): (hz: number) => number {
-  const secs = sections(b, rate);
+/** The response of `secs` in a row in dB, ready to evaluate at any
+ * frequency. */
+function response(secs: Biquad[], rate: number): (hz: number) => number {
   return (hz) => {
     const w = (2 * Math.PI * hz) / rate;
     let g = 1;
     for (const s of secs) g *= magnitude(s, w);
     return 20 * Math.log10(Math.max(g, 1e-12));
   };
+}
+
+/** A band's response, ready to evaluate at any frequency. */
+export function bandResponse(b: EqBand, rate: number): (hz: number) => number {
+  return response(sections(b, rate), rate);
+}
+
+/** The response of second-order filters of one type in a row, one per Q. */
+export function stagesResponse(type: FilterType, hz: number, qs: number[], rate: number): (hz: number) => number {
+  const w0 = omega(hz, rate);
+  return response(
+    qs.map((q) => stage(type, w0, q)),
+    rate,
+  );
 }
 
 /** A band with every value in range, as `EqBand::clamped`. */

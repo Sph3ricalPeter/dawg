@@ -9,12 +9,13 @@ import type { DeviceKind, DeviceParams, DeviceState } from "@/lib/api";
 import { compressor } from "./compressor";
 import { delay } from "./delay";
 import { eq } from "./eq";
+import { filter } from "./filter";
 import { limiter } from "./limiter";
 import { reverb } from "./reverb";
 import type { DeviceDef } from "./types";
 import { utility } from "./utility";
 
-const DEFS: { [K in DeviceKind]: DeviceDef<K> } = { eq, compressor, limiter, reverb, delay, utility };
+const DEFS: { [K in DeviceKind]: DeviceDef<K> } = { eq, filter, compressor, limiter, reverb, delay, utility };
 
 /** Every kind, in the order menus list them. */
 export const DEVICE_KINDS = Object.keys(DEFS) as DeviceKind[];

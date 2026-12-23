@@ -26,7 +26,7 @@ Plan and spec: the "dawg: design" Claude Doc. UI reference: the design mockup
   at onsets; a clip keeps the result in `Clip::audio`), `eq` (the EQ
   device's biquads), `device` (a channel's chain of devices, each with an
   id, power and a sidechain input) and `fx` (what each kind of device does:
-  EQ, Compressor, Limiter, Reverb, Delay, Utility; see "Adding a device"),
+  EQ, Filter, Compressor, Limiter, Reverb, Delay, Utility; see "Adding a device"),
   `analysis`
   (peak, LUFS, onsets, centroid: what an agent "hears"), `player`
   (the audio callback minus the device, plus the EQ analyser's tap and

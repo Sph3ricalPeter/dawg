@@ -272,7 +272,7 @@ export function ChainPanel() {
           ))}
           {!nDev && (
             <div className="chempty dim">
-              No devices on {channelName(s, id)} yet. Click <b>+</b> to add an EQ, a compressor, a limiter, a reverb or a delay.
+              No devices on {channelName(s, id)} yet. Click <b>+</b> to add an EQ, a filter, a compressor, a limiter, a reverb or a delay.
             </div>
           )}
           <button className="addcard" onClick={(e) => setMenu({ kind: "add", at: under(e.currentTarget) })} data-hint="Add a device">

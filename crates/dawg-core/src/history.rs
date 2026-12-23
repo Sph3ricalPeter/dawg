@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::command::gain_to_db;
 use crate::device::{Device, DeviceParams};
 use crate::eq::{BandKind, EqBand};
+use crate::fx::filter::resonance_share;
 use crate::fx::Unit;
 use crate::model::{Clip, FadeCurve, Project, Send, Track, MASTER};
 
@@ -656,14 +657,14 @@ fn chain_diff(b: &[Device], a: &[Device], push: &mut Push) {
                 let icon = d.kind().icon();
                 was.changes(now, &mut |f, x, y| {
                     let text = match f.unit {
-                        Unit::Flag => arrow(on_off(x != 0.0), on_off(y != 0.0)),
+                        u if u.switched() => arrow(fmt_unit(u, x), fmt_unit(u, y)),
                         _ => format!(
                             "{} {}",
                             f.name,
                             arrow(fmt_unit(f.unit, x), fmt_unit(f.unit, y))
                         ),
                     };
-                    push(icon, &[dev, f.name], f.name, text, f.unit != Unit::Flag);
+                    push(icon, &[dev, f.name], f.name, text, !f.unit.switched());
                 });
             }
         }
@@ -687,7 +688,11 @@ fn fmt_unit(unit: Unit, v: f32) -> String {
         Unit::Percent => format!("{}%", (v * 100.0).round()),
         Unit::Ratio => format!("{}:1", trim(v)),
         Unit::Number => format!("{}", (v * 1000.0).round() / 1000.0),
+        Unit::Resonance => format!("{}%", (resonance_share(v) * 100.0).round()),
         Unit::Flag => on_off(v != 0.0),
+        Unit::Choice(all) => all
+            .get(v as usize)
+            .map_or_else(String::new, |c| c.name.to_string()),
     }
 }
 
@@ -1116,6 +1121,43 @@ mod tests {
         assert_eq!(
             clip_place(&t("Drums"), "kick".into(), "Fades"),
             ["Drums", "kick", "Fades"]
+        );
+    }
+
+    #[test]
+    fn a_filters_choices_and_resonance_read_as_on_its_card() {
+        use crate::device::{FilterParams, FilterType};
+        let with = |p: FilterParams| {
+            Project::with_tracks(
+                48_000,
+                vec![Track {
+                    id: 1,
+                    name: "Bass".into(),
+                    chain: vec![Device::new(2, DeviceParams::Filter(p), 48_000)],
+                    ..Track::default()
+                }],
+            )
+        };
+        let was = FilterParams::default();
+        let line = |now: FilterParams| {
+            let d = describe(&with(was), &with(now), "Filter", &|_| String::new());
+            assert_eq!(d.place[..2], ["Bass", "Filter"]);
+            (d.place[2].clone(), d.change)
+        };
+        let shape = FilterType::HighPass;
+        assert_eq!(
+            line(FilterParams { shape, ..was }),
+            ("Type".into(), "Low pass → High pass".into())
+        );
+        let (place, change) = line(FilterParams { slope: 24, ..was });
+        assert_eq!(
+            (place.as_str(), change.as_str()),
+            ("Slope", "12 dB/oct → 24 dB/oct")
+        );
+        let (place, change) = line(FilterParams { q: 12.0, ..was });
+        assert_eq!(
+            (place.as_str(), change.as_str()),
+            ("Resonance", "Resonance 11% → 100%")
         );
     }
 

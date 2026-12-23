@@ -555,6 +555,10 @@ fn device_docs() -> String {
             .iter()
             .map(|f| match f.unit {
                 Unit::Flag => f.key.to_string(),
+                Unit::Choice(all) => {
+                    let all: Vec<&str> = all.iter().map(|c| c.json).collect();
+                    format!("{} ({})", f.key, all.join("|"))
+                }
                 _ => format!("{} ({}..{})", f.key, f.min, f.max),
             })
             .collect();
@@ -652,7 +656,15 @@ mod tests {
     #[test]
     fn every_device_kind_is_documented() {
         let doc = super::commands_doc();
-        for kind in ["eq", "compressor", "limiter", "reverb", "delay", "utility"] {
+        for kind in [
+            "eq",
+            "filter",
+            "compressor",
+            "limiter",
+            "reverb",
+            "delay",
+            "utility",
+        ] {
             assert!(
                 doc.contains(&format!("{kind} params: {{kind: \"{kind}\"")),
                 "{kind}"
@@ -660,6 +672,9 @@ mod tests {
         }
         assert!(doc.contains("thresholdDb (-60..0)"));
         assert!(doc.contains("pingPong"));
+        assert!(doc.contains(
+            "type (\"low_pass\"|\"high_pass\"|\"band_pass\"|\"notch\"), cutoffHz (20..20000), q (0.5..12), slope (12|24)"
+        ));
         assert!(doc.contains("- set_track_eq"));
     }
 }

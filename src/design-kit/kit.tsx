@@ -390,6 +390,7 @@ const plain = (kind: DeviceKind) => (id: number, on: boolean) => ({ id, on, side
 
 const DEVICES: Record<DeviceKind, (id: number, on: boolean) => DeviceState> = {
   eq: eqDevice,
+  filter: (id, on) => ({ ...plain("filter")(id, on), cutoffHz: 900, q: 3 }) as DeviceState,
   compressor: compDevice,
   limiter: plain("limiter"),
   reverb: plain("reverb"),
@@ -397,7 +398,7 @@ const DEVICES: Record<DeviceKind, (id: number, on: boolean) => DeviceState> = {
   utility: utilityDevice,
 };
 
-/** A device card: power, name, menu and its controls. `kind`: eq,
+/** A device card: power, name, menu and its controls. `kind`: eq, filter,
  * compressor, limiter, reverb, delay or utility. */
 export function DeviceCard({
   kind = "compressor",

@@ -23,6 +23,7 @@ use crate::eq::{Eq, EqBand};
 use crate::fx::compressor::CompFx;
 use crate::fx::delay::DelayFx;
 use crate::fx::eq::{EqFx, EqParams};
+use crate::fx::filter::FilterFx;
 use crate::fx::limiter::LimiterFx;
 use crate::fx::reverb::ReverbFx;
 use crate::fx::utility::UtilFx;
@@ -30,6 +31,7 @@ use crate::fx::{Field, Fx, Io, Unit};
 
 pub use crate::fx::compressor::CompParams;
 pub use crate::fx::delay::DelayParams;
+pub use crate::fx::filter::{FilterParams, FilterType};
 pub use crate::fx::limiter::LimiterParams;
 pub use crate::fx::reverb::ReverbParams;
 pub use crate::fx::utility::UtilityParams;
@@ -112,7 +114,7 @@ macro_rules! devices {
                 }
             }
 
-            /// Its numeric and on/off settings.
+            /// Its numeric, on/off and choice settings.
             pub fn fields(self) -> Vec<FieldInfo> {
                 match self {
                     $(DeviceKind::$Var => <$Fx as Fx>::FIELDS.iter().map(FieldInfo::of).collect(),)*
@@ -161,9 +163,9 @@ macro_rules! devices {
                 }
             }
 
-            /// Calls `f` with each numeric or on/off setting that differs
-            /// between `self` and `to` (the same kind): its field and the
-            /// two values.
+            /// Calls `f` with each setting in the kind's fields that
+            /// differs between `self` and `to` (the same kind): its field
+            /// and the two values.
             pub fn changes(&self, to: &DeviceParams, f: &mut dyn FnMut(FieldInfo, f32, f32)) {
                 match (self, to) {
                     $((DeviceParams::$Var(a), DeviceParams::$Var(b)) => {
@@ -217,6 +219,7 @@ macro_rules! devices {
 
 devices! {
     Eq: EqFx,
+    Filter: FilterFx,
     Compressor: CompFx,
     Limiter: LimiterFx,
     Reverb: ReverbFx,
@@ -467,6 +470,12 @@ mod tests {
             // Every field is a key of the params' JSON, in range by default.
             for f in kind.fields() {
                 let v = &json[f.key];
+                if let Unit::Choice(all) = f.unit {
+                    let v = v.to_string();
+                    assert!(all.iter().any(|c| c.json == v), "{}: {v}", f.key);
+                    assert_eq!((f.min, f.max), (0.0, all.len() as f32 - 1.0));
+                    continue;
+                }
                 let n = v.as_f64().or(v.as_bool().map(|b| b as u8 as f64));
                 let n = n.unwrap_or_else(|| panic!("{}: no {}", kind.name(), f.key));
                 assert!((f.min as f64..=f.max as f64).contains(&n), "{}", f.key);

@@ -1810,4 +1810,45 @@ mod tests {
         // The echoes carry on through the change.
         assert!(buf[..960 * 2].iter().any(|x| x.abs() > 0.05));
     }
+
+    #[test]
+    fn a_filter_sweeps_in_and_out_of_fully_open_without_a_click() {
+        use crate::device::{DeviceParams, FilterParams, FilterType};
+        use FilterType::{HighPass, LowPass};
+        // Fully open the device is skipped; the sweep brings it back.
+        let sweeps = [
+            (LowPass, [20_000.0, 19_000.0, 15_000.0, 200.0, 20_000.0]),
+            (HighPass, [20.0, 21.0, 60.0, 4000.0, 20.0]),
+        ];
+        for (shape, stops) in sweeps {
+            for slope in [12, 24] {
+                let set = |cutoff_hz| {
+                    DeviceParams::Filter(FilterParams {
+                        shape,
+                        cutoff_hz,
+                        slope,
+                        ..FilterParams::default()
+                    })
+                };
+                let mut p = project(false);
+                p.tracks[0].chain = vec![Device::new(9, set(stops[0]), RATE)];
+                assert!(!p.tracks[0].chain[0].active());
+                let mut r = Renderer::new(Arc::new(p.clone()), 0);
+                let mut out = Vec::new();
+                for hz in stops {
+                    let mut next = p.clone();
+                    assert!(next.tracks[0].chain[0].set_params(set(hz), RATE));
+                    let _ = r.swap_project(Arc::new(next));
+                    let mut buf = vec![0.0; 2048 * OUT_CHANNELS];
+                    r.process(&mut buf);
+                    out.extend(side(&buf, 0));
+                }
+                // A steady 0.5 in: a click would be a step of its own.
+                assert!(max_step(&out, 0.5) < 0.01, "{shape:?} {slope}");
+                // Open at both ends, untouched.
+                assert!(out[..2048].iter().all(|&x| x == 0.5));
+                assert!(out[4 * 2048 + RAMP + 1..].iter().all(|&x| x == 0.5));
+            }
+        }
+    }
 }

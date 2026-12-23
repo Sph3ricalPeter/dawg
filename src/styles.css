@@ -3650,6 +3650,25 @@ body.sizing-v * {
   border-color: var(--on-line);
   color: var(--on-ink);
 }
+.tgl.c2 {
+  display: grid;
+  grid-template-columns: repeat(2, auto);
+  align-content: start;
+}
+/* The filter's card: its curve over a row of controls. */
+.cbody.fltbody {
+  flex-direction: column;
+}
+.fltbody .eqg {
+  border-radius: var(--r-xs);
+  cursor: default;
+}
+.fltrow {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
 .addcard {
   width: 34px;
   flex: none;
