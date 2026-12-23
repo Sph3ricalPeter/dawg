@@ -7,7 +7,7 @@ import { deviceDef, deviceNames } from "@/devices";
 import { chanLabel, channelName, channelNumber, chainOf, fmtPan, MASTER_COLOR } from "@/lib/mixer";
 import { type MenuAt, under } from "@/lib/popup";
 import { trackColor } from "@/lib/timeline";
-import { useAutomation } from "@/lib/use-automation";
+import { useAutomation, useFollow } from "@/lib/use-automation";
 import { useMasterChain, useSession, useTracks } from "@/stores/session-store";
 import { PanelHead } from "./Dock";
 import { AddDeviceMenu, DeviceMenu, SendMenu, SidechainMenu } from "./RouteMenus";
@@ -114,6 +114,19 @@ function LiveValue({ target, own, name, fmt }: { target: Target; own: number; na
       {fmt(own)}
     </b>
   );
+}
+
+/** Where a channel sends, each with its level when that isn't 0 dB; an
+ * automated level follows its curve. */
+function Outputs({ from, outs }: { from: number; outs: { to: number; name: string; db: number }[] }) {
+  const ref = useRef<HTMLSpanElement>(null);
+  const text = (levels: number[]) => outs.map((o, i) => (Math.abs(levels[i]) < 0.05 ? o.name : `${o.name} ${fmtDb(levels[i])}`)).join(", ");
+  useFollow(
+    outs.map((o) => ({ target: { type: "send", from, to: o.to } as const, own: o.db })),
+    (levels) => setText(ref.current, text(levels)),
+    () => ref.current,
+  );
+  return <span ref={ref}>{text(outs.map((o) => o.db))}</span>;
 }
 
 /** Where a dragged card would land: the gap index among the cards. */
@@ -223,11 +236,6 @@ export function ChainPanel() {
 
   const nDev = chain.length;
   const allOff = nDev > 0 && chain.every((d) => !d.on);
-  const outLabel = isMaster
-    ? "Out"
-    : outs.length
-      ? outs.map((x) => `${channelName(s, x.to)}${x.gainDb !== 0 ? ` ${fmtDb(x.gainDb)}` : ""}`).join(", ")
-      : "No output";
 
   return (
     <section className="chp" style={{ ["--c" as string]: color }}>
@@ -244,14 +252,14 @@ export function ChainPanel() {
           {isMaster ? "Volume" : "Volume · Pan"}
           <span className="dim"> → </span>
           {isMaster ? (
-            <span>{outLabel}</span>
+            <span>Out</span>
           ) : (
             <button
               className={`hb out${outs.length ? "" : " none"}`}
               onClick={(e) => setMenu({ kind: "out", at: under(e.currentTarget) })}
               data-hint="Where this channel sends · click to tick destinations"
             >
-              {outLabel} ▾
+              {outs.length ? <Outputs key={id} from={id} outs={outs.map((x) => ({ to: x.to, name: channelName(s, x.to), db: x.gainDb }))} /> : "No output"} ▾
             </button>
           )}
         </span>

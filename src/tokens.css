@@ -44,7 +44,7 @@
   --grid-beat: #141414;
   --range: rgba(255, 255, 255, 0.05);
   --playhead: #f0f0f0;
-  --hdr-w: 168px;
+  --hdr-w: 180px;
 
   /* Knob colour by concern: level, stereo (pan, width), time and shape. */
   --knob: #2cc3ee;

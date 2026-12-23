@@ -1,22 +1,49 @@
-import { useRef, useState } from "react";
+import { useLayoutEffect, useRef, useState } from "react";
 import { fmtTime } from "@/lib/format";
 import { fmtBars, parsePosition, SNAPS, type Units } from "@/lib/grid";
 import { startDrag } from "@/lib/drag";
-import { gridOf, useSession } from "@/stores/session-store";
+import { onFrame } from "@/lib/frame-loop";
+import { gridOf, playClock, useSession } from "@/stores/session-store";
 import { useDismiss } from "@/ui/dismiss";
+import { setText } from "@/ui/knob-shape";
 import { Menu, MenuItem, MenuLabel, MenuSep } from "@/ui/Menu";
 
 /** The playhead readout: bars (with seconds under) or time. Double-click to
- * type a position like 5.1.1 or 0:12.5. */
+ * type a position like 5.1.1 or 0:12.5. While playing it reads the clock the
+ * playheads do and writes its text itself, so nothing re-renders. */
 export function Lcd() {
   const session = useSession((s) => s.session);
-  const playhead = useSession((s) => s.playhead);
+  const live = useSession((s) => s.playing && !s.scrubbing);
+  // Only followed while stopped or scrubbing; while playing the clock is.
+  const still = useSession((s) => (s.playing && !s.scrubbing ? 0 : s.playhead));
   const units = useSession((s) => gridOf(s).units);
-  const [typing, setTyping] = useState(false);
+  // The position typing starts from, while one is being typed.
+  const [typing, setTyping] = useState<string | null>(null);
+  const big = useRef<HTMLSpanElement>(null);
+  const small = useRef<HTMLSpanElement>(null);
   const rate = session?.rate ?? 48_000;
   const bpm = session?.bpm ?? 120;
+  const bars = units === "bars";
+  useLayoutEffect(() => {
+    if (typing !== null) return;
+    const show = (frame: number) => {
+      const time = fmtTime(frame / rate);
+      setText(big.current, bars ? fmtBars(frame, rate, bpm) : time);
+      setText(small.current, time);
+    };
+    if (!live) {
+      show(still);
+      return;
+    }
+    show(playClock.read());
+    return onFrame((now) => show(playClock.read(now)));
+  }, [live, still, rate, bpm, bars, typing]);
+  const type = () => {
+    const at = live ? playClock.read() : still;
+    setTyping(bars ? fmtBars(at, rate, bpm) : fmtTime(at / rate));
+  };
   const go = (text: string) => {
-    setTyping(false);
+    setTyping(null);
     const f = parsePosition(text, rate, bpm, units);
     if (f === null) {
       if (text.trim()) useSession.getState().showToast(`"${text}" isn't a position: try 5.1.1 or 0:12.5`, { error: true });
@@ -26,30 +53,28 @@ export function Lcd() {
   };
   return (
     <div
-      className={`lcd${units === "bars" ? " bars" : ""}`}
+      className={`lcd${bars ? " bars" : ""}`}
       data-tip="Playhead position · double-click to type one, like 5.1.1 or 0:12.5"
-      onDoubleClick={() => session && setTyping(true)}
+      onDoubleClick={() => session && type()}
     >
-      {typing ? (
+      {typing !== null ? (
         <input
           className="lcdin"
           autoFocus
-          defaultValue={units === "bars" ? fmtBars(playhead, rate, bpm) : fmtTime(playhead / rate)}
+          defaultValue={typing}
           onFocus={(e) => e.target.select()}
           onBlur={(e) => go(e.target.value)}
           onKeyDown={(e) => {
             if (e.key === "Enter") (e.target as HTMLInputElement).blur();
-            if (e.key === "Escape") setTyping(false);
+            if (e.key === "Escape") setTyping(null);
             e.stopPropagation();
           }}
         />
-      ) : units === "bars" ? (
-        <>
-          <span className="big">{fmtBars(playhead, rate, bpm)}</span>
-          <span className="small">{fmtTime(playhead / rate)}</span>
-        </>
       ) : (
-        <span className="big">{fmtTime(playhead / rate)}</span>
+        <>
+          <span className="big" ref={big} />
+          {bars && <span className="small" ref={small} />}
+        </>
       )}
     </div>
   );
