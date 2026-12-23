@@ -2,6 +2,7 @@ import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { TrackState } from "@/lib/api";
 import { addFilesDialog } from "@/lib/actions";
 import { startDrag } from "@/lib/drag";
+import { settleDropped, startReorder } from "@/lib/reorder";
 import { clamp, fmtTime } from "@/lib/format";
 import { knobControl } from "@/lib/knob";
 import { gridOf, scrollSpan, snapStep, timelineLimit, useSession, useTracks } from "@/stores/session-store";
@@ -281,10 +282,14 @@ export function TrackHeader({
   track,
   index,
   onResize,
+  onReorder,
 }: {
   track: TrackState;
   index: number;
   onResize: (e: React.PointerEvent) => void;
+  /** A press on the header outside its controls, which drags the track
+   * up or down to reorder. */
+  onReorder?: (e: React.PointerEvent) => void;
 }) {
   const session = useSession((s) => s.session);
   const [renaming, setRenaming] = useState(false);
@@ -320,7 +325,10 @@ export function TrackHeader({
       className={`th${selected ? " sel" : ""}`}
       data-chan={track.id}
       style={{ ["--c" as string]: trackColor(index, track.color, track.category) }}
-      onPointerDown={() => store().channel !== track.id && store().selectChannel(track.id)}
+      onPointerDown={(e) => {
+        if (store().channel !== track.id) store().selectChannel(track.id);
+        if (!renaming && e.button === 0 && !(e.target as HTMLElement).closest(".tcl, .rsz, button, input")) onReorder?.(e);
+      }}
       onContextMenu={(e) => {
         e.preventDefault();
         setMenu({ x: e.clientX, y: e.clientY });
@@ -356,7 +364,7 @@ export function TrackHeader({
           ) : (
             <span
               onDoubleClick={() => setRenaming(true)}
-              data-hint={`${category ? `${category.name} · ` : ""}Double-click to rename · right-click for the category, colour and other track options`}
+              data-hint={`${category ? `${category.name} · ` : ""}Drag up or down to reorder · double-click to rename · right-click for the category, colour and other track options`}
             >
               {category && <LabelIcon icon={category.icon} />}
               {track.name || `Track ${index + 1}`}
@@ -542,8 +550,26 @@ export function Editor() {
     const rb = r.getBoundingClientRect();
     el.scrollTop += rb.top + a.frac * rb.height - (el.getBoundingClientRect().top + a.y);
   }, [heights]);
+  // Once a dropped track's new order renders, drop the slide's transforms.
+  const order = tracks.map((t) => t.id).join(",");
+  useLayoutEffect(() => settleDropped(ref.current), [order]);
   if (!session) return null;
   const tall = tracks.length === 1;
+  // Dragging a header moves the track among the lanes (and its strip in
+  // the mixer, which follows the same order). Mixer-only channels keep
+  // their place relative to the lanes around them, as Alt+Up/Down does.
+  const reorder = (e: React.PointerEvent, id: number) => {
+    const el = ref.current;
+    if (!el) return;
+    startReorder(e, {
+      items: [...el.querySelectorAll<HTMLElement>(":scope > .trow:not(.add)")],
+      from: tracks.findIndex((t) => t.id === id),
+      axis: "y",
+      container: el,
+      scroller: el,
+      onDrop: (to) => useSession.getState().apply({ type: "move_track", track: id, index: channels.indexOf(tracks[to]) }),
+    });
+  };
   // The header's bottom edge resizes the track; Alt resizes every track and
   // a double-click goes back to the default height.
   const resetHeight = (id: number, all: boolean) => {
@@ -605,7 +631,7 @@ export function Editor() {
             key={t.id}
             style={heights[t.id] ? { height: heights[t.id] } : undefined}
           >
-            <TrackHeader track={t} index={channels.indexOf(t)} onResize={(e) => resize(e, t.id)} />
+            <TrackHeader track={t} index={channels.indexOf(t)} onResize={(e) => resize(e, t.id)} onReorder={(e) => reorder(e, t.id)} />
             <Lane track={t} index={channels.indexOf(t)} />
           </div>
         ))}

@@ -2,6 +2,7 @@ import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { MASTER, type SessionState, type TrackState, type DeviceState } from "@/lib/api";
 import { commitDrag, removeSend, setMasterGain, setMix, setSend } from "@/lib/chain-edit";
 import { startDrag } from "@/lib/drag";
+import { settleDropped, startReorder } from "@/lib/reorder";
 import { onFrame, toDb } from "@/lib/frame-loop";
 import { knobControl } from "@/lib/knob";
 import { chanLabel, channelName, channelNumber, fmtPan, MASTER_COLOR, wouldLoop } from "@/lib/mixer";
@@ -26,9 +27,6 @@ const store = useSession.getState;
 
 const FLOOR = -70;
 
-/** How long the strips take to slide aside while one is dragged. Matches
- * `.strips.reorder .mxs` in the CSS. */
-const REORDER_MS = 140;
 
 interface MeterState {
   v: [number, number];
@@ -279,8 +277,6 @@ export function MixerPanel() {
   const reordering = useRef(false);
   // Starts the meter loop if it's idle, so it redraws while strips move.
   const kickMeters = useRef<() => void>(() => {});
-  // A drop waiting for the new order to render, to clear the transforms.
-  const dropped = useRef(false);
 
   const s: SessionState | null = session ? { ...session, tracks, masterChain } : null;
   const chans: Chan[] = s
@@ -430,98 +426,9 @@ export function MixerPanel() {
   // Once a dropped strip's new order renders, the strips sit where the
   // transforms put them: drop the transforms without animating.
   const order = tracks.map((t) => t.id).join(",");
-  useLayoutEffect(() => {
-    if (dropped.current) endReorder(inner.current, false);
-    dropped.current = false;
-  }, [order]);
+  useLayoutEffect(() => settleDropped(inner.current), [order]);
 
   if (!s) return null;
-
-  /** Ends a strip drag: clears the transforms, animated back or at once. */
-  function endReorder(el: HTMLElement | null, animate: boolean) {
-    if (!el) return;
-    const strips = el.querySelectorAll<HTMLElement>(":scope > .mxs");
-    if (!animate) el.classList.add("settle");
-    strips.forEach((x) => {
-      x.classList.remove("lifted");
-      x.style.transform = "";
-    });
-    const done = () => {
-      el.classList.remove("reorder", "settle");
-      reordering.current = false;
-    };
-    if (animate) window.setTimeout(done, REORDER_MS);
-    else {
-      void el.offsetWidth;
-      done();
-    }
-  }
-
-  /** Drags a strip by its name block to a new place among the channels;
-   * the others slide aside, and the drop moves the track (in the timeline
-   * too, since the mixer shows the tracks in timeline order). */
-  const dragStrip = (e: React.PointerEvent, id: number) => {
-    const el = inner.current;
-    const sc = body.current;
-    if (!el || !sc || dropped.current) return;
-    const strips = [...el.querySelectorAll<HTMLElement>(":scope > .mxs:not(.master)")];
-    const from = strips.findIndex((x) => Number(x.dataset.chan) === id);
-    if (from < 0 || strips.length < 2) return;
-    const me = strips[from];
-    const lefts = strips.map((x) => x.getBoundingClientRect().left);
-    const pitch = lefts[1] - lefts[0];
-    const x0 = e.clientX;
-    const scroll0 = sc.scrollLeft;
-    let px = x0;
-    let to = from;
-    let stopFrame: (() => void) | null = null;
-    const layout = (dt: number) => {
-      // Scrolls when held near either edge of the panel.
-      const box = sc.getBoundingClientRect();
-      const edge = 36;
-      const v = px < box.left + edge ? -(box.left + edge - px) : px > box.right - edge ? px - (box.right - edge) : 0;
-      if (v) sc.scrollLeft += Math.max(-edge, Math.min(edge, v)) * 18 * dt;
-      const dx = px - x0 + sc.scrollLeft - scroll0;
-      const min = lefts[0] - lefts[from];
-      const max = lefts[strips.length - 1] - lefts[from];
-      const at = Math.max(min, Math.min(max, dx));
-      to = Math.max(0, Math.min(strips.length - 1, from + Math.round(at / pitch)));
-      me.style.transform = `translateX(${at}px)`;
-      strips.forEach((x, i) => {
-        if (i === from) return;
-        const shift = from < to && i > from && i <= to ? -pitch : to < from && i >= to && i < from ? pitch : 0;
-        x.style.transform = shift ? `translateX(${shift}px)` : "";
-      });
-    };
-    startDrag(e, {
-      move: (_dx, _dy, ev) => {
-        px = ev.clientX;
-        if (stopFrame) return;
-        reordering.current = true;
-        el.classList.add("reorder");
-        me.classList.add("lifted");
-        kickMeters.current();
-        stopFrame = onFrame((_, dt) => layout(dt));
-      },
-      end: (moved) => {
-        stopFrame?.();
-        if (!moved) return;
-        if (to === from) return endReorder(el, true);
-        // Settles into its slot while the move is applied.
-        me.classList.remove("lifted");
-        me.style.transform = `translateX(${(to - from) * pitch}px)`;
-        dropped.current = true;
-        void store()
-          .apply({ type: "move_track", track: id, index: to })
-          .then((ok) => {
-            if (!ok && dropped.current) {
-              dropped.current = false;
-              endReorder(el, true);
-            }
-          });
-      },
-    });
-  };
 
   const addChannel = () => {
     const n = tracks.filter((t) => !t.lane).length + 1;
@@ -531,6 +438,29 @@ export function MixerPanel() {
         const last = store().session?.tracks.at(-1);
         if (ok && last) store().selectChannel(last.id, true);
       });
+  };
+
+  /** Drags a strip by its name block to a new place among the channels;
+   * the drop moves the track (in the timeline too, since the mixer shows
+   * the tracks in timeline order). */
+  const dragStrip = (e: React.PointerEvent, id: number) => {
+    const el = inner.current;
+    const sc = body.current;
+    if (!el || !sc) return;
+    const items = [...el.querySelectorAll<HTMLElement>(":scope > .mxs:not(.master)")];
+    startReorder(e, {
+      items,
+      from: items.findIndex((x) => Number(x.dataset.chan) === id),
+      axis: "x",
+      container: el,
+      scroller: sc,
+      onStart: () => {
+        reordering.current = true;
+        kickMeters.current();
+      },
+      onDrop: (to) => store().apply({ type: "move_track", track: id, index: to }),
+      onEnd: () => (reordering.current = false),
+    });
   };
 
   /** Drags a cable from the selected strip's source chevron onto a strip

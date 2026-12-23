@@ -96,9 +96,7 @@ Plan and spec: the "dawg: design" Claude Doc. UI reference: the design mockup
   Mixer and chain: `components/ChainPanel.tsx` (the selected channel's
   device cards; each kind's card, name, defaults and hints are a file in
   `src/devices`, built from `devices/kit.tsx`), `components/MixerPanel.tsx`
-  (strips, route row, cables, meters drawn on one canvas; drag a strip by
-  its name to reorder, which moves the track since strips follow the
-  timeline order),
+  (strips, route row, cables, meters drawn on one canvas),
   `RouteMenus.tsx` (sends, sidechain, add device), `lib/mixer.ts` (channel
   numbers, loop checks as the engine's), `lib/chain-edit.ts` (edits as
   drafts while dragging). The mixer is one fixed design (narrow strips,
@@ -123,6 +121,9 @@ Plan and spec: the "dawg: design" Claude Doc. UI reference: the design mockup
   custom labels and each file's labels and star, saved to `library.json`
   beside the settings. Track categories should read Type labels from there.
   The Browser UI for them is `components/BrowserLabels.tsx`.
+  Reordering: drag a mixer strip by its name or a track header outside its
+  controls (`lib/reorder.ts`, shared by both); either one is `move_track`,
+  since the mixer shows the tracks in timeline order.
   Tooltips: put `data-tip` on an element, not `title`; `components/Tooltip.tsx`
   is the one styled tooltip (a stray `title` is converted on hover). `data-hint`
   is the status bar's longer hint.
