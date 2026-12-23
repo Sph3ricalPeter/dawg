@@ -1,6 +1,7 @@
 //! `dawg-cli` as a library: the MCP tools, the server, and the pipe the app
 //! listens on so an agent can work in the open window.
 
+pub mod automation;
 pub mod mcp;
 pub mod pipe;
 pub mod png;

@@ -309,6 +309,152 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    fn said(r: &Value) -> Value {
+        assert_eq!(r["isError"], false, "{r}");
+        serde_json::from_str(r["content"][0]["text"].as_str().unwrap()).unwrap()
+    }
+
+    #[test]
+    fn an_agent_automates_in_seconds_and_hertz() {
+        let dir = tmp("automation");
+        let a = wav(&dir, "hit.wav");
+        let mut s = Server::new(false);
+        tool(&mut s, "new_project", json!({}));
+        tool(&mut s, "import_files", json!({ "paths": [a] }));
+        let v = said(&tool(&mut s, "get_project", json!({})));
+        let track = v["tracks"][0]["id"].clone();
+        assert_eq!(v["automationLanes"], json!([]));
+        let add =
+            json!({ "commands": [{ "type": "add_device", "channel": track, "kind": "filter" }] });
+        let v = said(&tool(&mut s, "apply", add));
+        let device = v["tracks"][0]["chain"][0]["id"].clone();
+        let cutoff = json!({ "type": "device_param", "device": device, "param": "cutoffHz" });
+
+        // A sweep is one call.
+        let v = said(&tool(
+            &mut s,
+            "apply",
+            json!({ "label": "open the filter", "commands": [{
+                "type": "add_automation", "target": cutoff,
+                "points": [{ "time": 0.1, "value": 200 }, { "time": 0.4, "value": 8000, "shape": "hold" }]
+            }] }),
+        ));
+        let clip = &v["automationLanes"][0]["clips"][0];
+        assert_eq!(clip["target"], cutoff);
+        assert_eq!(clip["name"], "C1 Track 1 · Filter · Cutoff");
+        assert_eq!(clip["unit"], "hz");
+        assert_eq!(
+            (&clip["start"], &clip["length"]),
+            (&json!(4800), &json!(14_400))
+        );
+        assert_eq!(clip["startSeconds"], 0.1);
+        assert_eq!(clip["lengthSeconds"], 0.3);
+        assert_eq!(
+            clip["points"],
+            json!([{ "time": 0.1, "value": 200.0 }, { "time": 0.4, "value": 8000.0, "shape": "hold" }])
+        );
+        assert!(v.get("warnings").is_none());
+        // Halfway is halfway to the ear.
+        let p = s.session.as_ref().unwrap().project().clone();
+        let t = dawg_core::Target::DeviceParam {
+            device: device.as_u64().unwrap(),
+            param: dawg_core::ParamKey::new("cutoffHz").unwrap(),
+        };
+        let mid = p.automated_travel(t, 12_000).unwrap();
+        let hz = p.control(t).unwrap().value(mid);
+        assert!((hz - (200f32 * 8000.0).sqrt()).abs() < 0.5, "{hz}");
+
+        // The same points after a move in the same call, then set the knob:
+        // it works, and says why nothing changes.
+        let id = clip["id"].clone();
+        let v = said(&tool(
+            &mut s,
+            "apply",
+            json!({ "commands": [
+                { "type": "move_automation", "clip": id, "start": 0 },
+                { "type": "set_automation", "clip": id, "points": [
+                    { "time": 0, "value": 100 }, { "time": 0.2, "value": 1000, "tension": 0.5 }, { "time": 0.3, "value": 50 }
+                ] },
+                { "type": "set_device", "device": device, "params": { "kind": "filter", "cutoffHz": 500 } }
+            ] }),
+        ));
+        let clip = &v["automationLanes"][0]["clips"][0];
+        assert_eq!(clip["startSeconds"], 0.0);
+        assert_eq!(
+            clip["points"][1],
+            json!({ "time": 0.2, "value": 1000.0, "tension": 0.5 })
+        );
+        let warned = v["warnings"].as_array().unwrap();
+        assert_eq!(warned.len(), 1);
+        let w = warned[0].as_str().unwrap();
+        assert!(
+            w.contains("Filter · Cutoff") && w.contains(&format!("clip {id}")),
+            "{w}"
+        );
+
+        // Choices and power by their values, a flat clip, and what's refused.
+        let v = said(&tool(
+            &mut s,
+            "apply",
+            json!({ "commands": [
+                { "type": "add_automation", "target": { "type": "device_param", "device": device, "param": "type" },
+                  "points": [{ "time": 0, "value": "low_pass", "shape": "hold" }, { "time": 0.2, "value": "high_pass" }] },
+                { "type": "add_automation", "target": { "type": "device_on", "device": device },
+                  "points": [{ "time": 0, "value": true, "shape": "hold" }, { "time": 0.25, "value": false }] },
+                { "type": "add_automation", "target": { "type": "volume", "channel": 0 }, "from": 0, "to": 0.5 }
+            ] }),
+        ));
+        let all: Vec<&Value> = v["automationLanes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|l| l["clips"].as_array().unwrap())
+            .collect();
+        let of = |name: &str| {
+            *all.iter()
+                .find(|c| c["name"].as_str().unwrap().ends_with(name))
+                .unwrap()
+        };
+        assert_eq!(of("Type")["points"][1]["value"], "high_pass");
+        assert_eq!(of("Power")["points"][1]["value"], false);
+        assert_eq!(of("Master · Volume")["points"][0]["value"], 0.0);
+        let pan = json!({ "type": "pan", "channel": track });
+        for (bad, why) in [
+            (
+                json!({ "target": cutoff, "points": [{ "at": 0, "value": 1 }] }),
+                "time",
+            ),
+            (
+                json!({ "target": cutoff, "points": [{ "time": 1, "value": 1 }] }),
+                "to must be after",
+            ),
+            (
+                json!({ "target": cutoff, "start": 0, "length": 10 }),
+                "seconds",
+            ),
+            (
+                json!({ "target": pan, "from": 1, "points": [{ "time": 0, "value": 0 }, { "time": 2, "value": 0 }] }),
+                "before",
+            ),
+            (
+                json!({ "target": { "type": "pan", "channel": 0 }, "from": 0, "to": 1 }),
+                "no pan",
+            ),
+            (
+                json!({ "target": { "type": "device_param", "device": device, "param": "type" }, "points": [{ "time": 0, "value": "comb" }, { "time": 1, "value": "notch" }] }),
+                "one of",
+            ),
+        ] {
+            let mut c = bad.clone();
+            c["type"] = json!("add_automation");
+            let r = tool(&mut s, "apply", json!({ "commands": [c] }));
+            assert_eq!(r["isError"], true, "{bad}");
+            let e = r["content"][0]["text"].as_str().unwrap();
+            assert!(e.starts_with("commands[0]: ") && e.contains(why), "{e}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn a_take_is_one_undo_step_around_the_users_edits() {
         let dir = tmp("take");

@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::sync::Arc;
 
-use crate::{frames, open, png};
+use crate::{automation, frames, open, png};
 
 /// What the user has selected in the app: what "this" means.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -126,10 +126,7 @@ impl Tools<'_> {
                 Ok(vec![text(&json!(sel).to_string())])
             }
             "apply" => {
-                let commands: Vec<Command> = serde_json::from_value(
-                    a.get("commands").cloned().ok_or("commands is required")?,
-                )
-                .map_err(|e| format!("commands: {e}"))?;
+                let commands = a.get("commands").ok_or("commands is required")?;
                 let label = a
                     .get("label")
                     .and_then(Value::as_str)
@@ -139,6 +136,8 @@ impl Tools<'_> {
                 let s = slot
                     .as_mut()
                     .ok_or("nothing is open: call open or new_project first")?;
+                let commands = automation::commands(commands, s.project())?;
+                let was = s.project().clone();
                 // An agent's edit is its own step, even mid-drag in the app.
                 s.end_gesture();
                 let before = s.undo_len();
@@ -173,7 +172,13 @@ impl Tools<'_> {
                     }
                     t.last = Some((s.project().clone(), s.undo_len()));
                 }
-                self.state()
+                let warnings = automation::warnings(&was, s.project());
+                let mut v = summary(s);
+                v["attached"] = json!(self.ctx.attached);
+                if !warnings.is_empty() {
+                    v["warnings"] = json!(warnings);
+                }
+                Ok(vec![text(&v.to_string())])
             }
             "begin_take" => {
                 let label = str_arg(a, "label")?.trim().to_string();
@@ -417,6 +422,8 @@ pub fn summary(s: &Session) -> Value {
     if let Some(o) = v.as_object_mut() {
         o.insert("startSeconds".into(), json!(st.start as f64 / rate));
         o.insert("endSeconds".into(), json!(st.end as f64 / rate));
+        o.insert("automationLanes".into(), automation::lanes(s.project()));
+        o.remove("overrides");
         o.remove("canUndo");
         o.remove("canRedo");
     }
@@ -579,7 +586,11 @@ fn device_docs() -> String {
 
 /// Every command `apply` takes, as its description lists them.
 fn commands_doc() -> String {
-    format!("{COMMANDS}{}{COMMANDS_END}", device_docs())
+    format!(
+        "{COMMANDS}{}{COMMANDS_END}\n{}",
+        device_docs(),
+        automation::docs()
+    )
 }
 
 fn range_props() -> Value {
@@ -617,7 +628,7 @@ pub fn list() -> Value {
           "inputSchema": obj(json!({ "path": { "type": "string", "description": "Absolute path." } }), &["path"]) },
         { "name": "new_project", "description": "Start an empty, unsaved project. The first file imported sets its sample rate.",
           "inputSchema": obj(json!({}), &[]) },
-        { "name": "get_project", "description": "The open session: tracks, clips, sources, tempo, master, history. Frames are at `rate`.",
+        { "name": "get_project", "description": "The open session: tracks, clips, sources, tempo, master, automation lanes, history. Frames are at `rate`; automation clips also have seconds, and their points are {time: seconds on the timeline, value in real units}. A control with automation follows its clips, not the value shown on its track or device.",
           "inputSchema": obj(json!({}), &[]) },
         { "name": "import_files", "description": "Add WAV or MP3 files as clips: each on a new track, or end to end on `track`. One undo step.",
           "inputSchema": obj(json!({
