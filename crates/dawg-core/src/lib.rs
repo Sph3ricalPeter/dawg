@@ -7,11 +7,13 @@
 //! the real-time path.
 
 pub mod analysis;
+pub mod automation;
 pub mod category;
 pub mod command;
 pub mod device;
 pub mod eq;
 pub mod file;
+mod follow;
 pub mod fx;
 pub mod history;
 mod model;
@@ -26,6 +28,7 @@ pub mod session;
 pub mod stretch;
 pub mod wav;
 
+pub use automation::{AutoClip, AutoLane, AutoPoint, AutoShape, ParamKey, Target};
 pub use command::{Command, CommandError};
 pub use device::{Device, DeviceEntry, DeviceKind, DeviceParams};
 pub use eq::{BandKind, Eq, EqBand};

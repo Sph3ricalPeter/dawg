@@ -15,6 +15,8 @@ use std::sync::Arc;
 use realfft::RealFftPlanner;
 use rtrb::{Consumer, Producer, RingBuffer};
 
+use crate::automation::Target;
+pub use crate::follow::MAX_OVERRIDES;
 use crate::model::Project;
 use crate::render::{Renderer, DEVICE_STATES, METER_TRACKS, NO_TAP, OUT_CHANNELS};
 
@@ -47,6 +49,14 @@ pub enum PlayerMsg {
         looping: Option<u64>,
     },
     Stop,
+    /// An automated control turned by hand: it plays at `travel` (0 to 1)
+    /// in place of its curve.
+    Override {
+        target: Target,
+        travel: f64,
+    },
+    /// Back to the curve, for one control or all of them.
+    Release(Option<Target>),
 }
 
 pub struct PlayerShared {
@@ -116,6 +126,10 @@ impl PlayerHandle {
     /// Sends `msg`. Returns false if the player stopped taking messages.
     pub fn send(&mut self, msg: PlayerMsg) -> bool {
         self.collect();
+        if let PlayerMsg::Project(p) = &msg {
+            // Here, not on the audio thread.
+            p.prepare();
+        }
         if let PlayerMsg::Play { from, .. } = msg {
             // Report the new position straight away, before the callback
             // picks it up.
@@ -421,9 +435,14 @@ impl Player {
                         },
                     }
                 }
+                PlayerMsg::Override { target, travel } => {
+                    self.renderer.hold_override(target, travel);
+                }
+                PlayerMsg::Release(target) => self.renderer.release_override(target),
                 PlayerMsg::Stop => {
                     if self.playing {
                         self.halt();
+                        self.renderer.freeze();
                         // What was rendered ahead is clips that won't be
                         // heard now.
                         self.block_pos = 0;
@@ -475,7 +494,7 @@ impl Player {
     /// as their tails last; the next start clears them.
     fn halt(&mut self) {
         self.playing = false;
-        self.ring = self.renderer.project().tail_frames();
+        self.ring = self.renderer.tail_frames();
     }
 
     fn start(&mut self, from: u64, to: u64, looping: Option<u64>) {
@@ -608,6 +627,51 @@ mod tests {
                 ..Track::default()
             }],
         ))
+    }
+
+    /// An override is played until it is released, and one on a control with
+    /// no automation changes nothing.
+    #[test]
+    fn overrides_reach_the_sound() {
+        use crate::{AutoPoint, Command, Target};
+        let volume = Target::Volume { channel: 1 };
+        let p = Project::with_tracks(
+            48_000,
+            vec![Track {
+                id: 1,
+                clips: vec![Clip::new(Arc::new(Source::new(1, vec![0.5; 48_000])), 0)],
+                ..Track::default()
+            }],
+        );
+        let auto = Command::AddAutomation {
+            target: volume,
+            start: 0,
+            length: 40_000,
+            lane: None,
+            points: Some(vec![AutoPoint::new(0, 0.75), AutoPoint::new(40_000, 0.75)]),
+        };
+        let auto = Arc::new(auto.apply(&p).unwrap());
+        for (project, held) in [(auto, 0.0), (Arc::new(p), 0.5)] {
+            let (mut player, mut handle) = player(project, 48_000, 2);
+            let mut level = |handle: &mut PlayerHandle, msg| {
+                handle.send(msg);
+                let mut buf = vec![0.0f32; 2 * 4800];
+                player.fill(&mut buf);
+                (buf[2 * 4799] * 1e4).round() / 1e4
+            };
+            let play = PlayerMsg::Play {
+                from: 0,
+                to: 48_000,
+                looping: None,
+            };
+            assert_eq!(level(&mut handle, play), 0.5);
+            let msg = PlayerMsg::Override {
+                target: volume,
+                travel: 0.0,
+            };
+            assert_eq!(level(&mut handle, msg), held);
+            assert_eq!(level(&mut handle, PlayerMsg::Release(Some(volume))), 0.5);
+        }
     }
 
     #[test]

@@ -12,7 +12,7 @@ use std::f64::consts::PI;
 
 use serde::{Deserialize, Serialize};
 
-use super::{field, Choice, Field, Fx, Io, Ramp, Unit, CH};
+use super::{field, Choice, Field, Fx, Io, Ramp, Scale, Unit, CH};
 
 pub const MIN_CUTOFF_HZ: f32 = 20.0;
 pub const MAX_CUTOFF_HZ: f32 = 20_000.0;
@@ -182,18 +182,18 @@ impl Voice {
     }
 
     /// Filters `buf` while the settings go from `a` to `b` in a straight
-    /// line.
-    fn run(&mut self, buf: &mut [f32], a: &Point, b: &Point) {
+    /// line over `whole` frames, `done` of them already past.
+    fn run(&mut self, buf: &mut [f32], a: &Point, b: &Point, done: usize, whole: usize) {
         let shape = self.shape;
         let stages = if self.steep { 2 } else { 1 };
         let (k0, k1) = (damping(a.q, self.steep), damping(b.q, self.steep));
         let still = a == b;
         let mut co = [Coefs::new(b.g, k1[0]), Coefs::new(b.g, k1[1])];
         let frames = buf.as_chunks_mut::<CH>().0;
-        let step = 1.0 / frames.len().max(1) as f64;
+        let step = 1.0 / whole.max(1) as f64;
         for (i, f) in frames.iter_mut().enumerate() {
             if !still {
-                let t = (i + 1) as f64 * step;
+                let t = (done + i + 1) as f64 * step;
                 let g = a.g + (b.g - a.g) * t;
                 for s in 0..stages {
                     co[s] = Coefs::new(g, k0[s] + (k1[s] - k0[s]) * t);
@@ -227,8 +227,13 @@ pub struct FilterFx {
     /// Cutoff and resonance as log2, on their way to their settings.
     oct: Ramp,
     q_oct: Ramp,
-    /// Where they were at the last frame.
+    /// The segment being played while they move: from `was` to `at`, over
+    /// `seg` frames, `seg_done` of them played. A block may end inside one,
+    /// so where blocks are cut never changes the sound.
+    was: Point,
     at: Point,
+    seg: usize,
+    seg_done: usize,
     voice: Voice,
     /// The filter from before a change of type or slope, while it fades
     /// out.
@@ -257,6 +262,8 @@ impl Fx for FilterFx {
             max: 3.0,
             get: |p| p.shape as u8 as f32,
             set: |p, v| p.shape = TYPES[(v.round().max(0.0) as usize).min(3)],
+            scale: Scale::Stepped,
+            automatable: true,
         },
         field!(
             FilterParams,
@@ -266,8 +273,9 @@ impl Fx for FilterFx {
             Hz,
             MIN_CUTOFF_HZ,
             MAX_CUTOFF_HZ
-        ),
-        field!(FilterParams, "Resonance", "q", q, Resonance, MIN_Q, MAX_Q),
+        )
+        .log(),
+        field!(FilterParams, "Resonance", "q", q, Resonance, MIN_Q, MAX_Q).log(),
         Field {
             name: "Slope",
             key: "slope",
@@ -279,6 +287,8 @@ impl Fx for FilterFx {
             max: 1.0,
             get: |p| if is_steep(p) { 1.0 } else { 0.0 },
             set: |p, v| p.slope = if v >= 0.5 { 24 } else { 12 },
+            scale: Scale::Stepped,
+            automatable: true,
         },
     ];
 
@@ -293,7 +303,10 @@ impl Fx for FilterFx {
             rate: rate as f64,
             oct: Ramp::at(oct),
             q_oct: Ramp::at(q_oct),
+            was: Point::new(oct, q_oct, rate as f64),
             at: Point::new(oct, q_oct, rate as f64),
+            seg: 0,
+            seg_done: 0,
             voice: Voice::of(&p),
             from: Voice::of(&p),
             fade_left: 0,
@@ -304,6 +317,8 @@ impl Fx for FilterFx {
         self.oct.jump(p.cutoff_hz.log2());
         self.q_oct.jump(p.q.log2());
         self.at = Point::new(self.oct.cur, self.q_oct.cur, self.rate);
+        self.seg = 0;
+        self.seg_done = 0;
         self.voice = Voice::of(p);
         self.fade_left = 0;
     }
@@ -318,6 +333,7 @@ impl Fx for FilterFx {
         self.q_oct.set(p.q.log2(), io.ramp);
         if io.ramp == 0 {
             self.at = Point::new(self.oct.cur, self.q_oct.cur, self.rate);
+            self.seg_done = self.seg;
         }
         let whole = io.fade.max(1);
         let next = Voice::of(p);
@@ -333,27 +349,50 @@ impl Fx for FilterFx {
         for v in [&mut self.voice, &mut self.from] {
             v.wet.set(wet_of(v.shape, p.cutoff_hz), io.ramp);
         }
-        for seg in io.buf.chunks_mut(SEG * CH) {
-            let a = self.at;
-            if self.oct.moving() || self.q_oct.moving() {
-                for _ in 0..seg.len() / CH {
+        let mut rest = &mut *io.buf;
+        while !rest.is_empty() {
+            if self.seg_done == self.seg {
+                // The next segment: never past where the settings arrive.
+                self.was = self.at;
+                self.seg_done = 0;
+                let left = self.oct.left().max(self.q_oct.left()) as usize;
+                self.seg = left.min(SEG);
+                for _ in 0..self.seg {
                     self.oct.next();
                     self.q_oct.next();
                 }
-                self.at = Point::new(self.oct.cur, self.q_oct.cur, self.rate);
+                if self.seg > 0 {
+                    self.at = Point::new(self.oct.cur, self.q_oct.cur, self.rate);
+                }
             }
-            let b = self.at;
+            let frames = rest.len() / CH;
+            // Holding still, any length will do.
+            let (n, whole_seg) = match self.seg {
+                0 => (frames.min(SEG), 1),
+                s => (frames.min(s - self.seg_done), s),
+            };
+            let done = self.seg_done;
+            if self.seg > 0 {
+                self.seg_done += n;
+            }
+            let (a, b) = (self.was, self.at);
+            let (seg, after) = std::mem::take(&mut rest).split_at_mut(n * CH);
+            rest = after;
             if self.fade_left == 0 {
-                self.voice.run(seg, &a, &b);
+                self.voice.run(seg, &a, &b, done, whole_seg);
                 continue;
             }
             let old = &mut io.scratch[..seg.len()];
             old.copy_from_slice(seg);
-            self.from.run(old, &a, &b);
-            self.voice.run(seg, &a, &b);
+            self.from.run(old, &a, &b, done, whole_seg);
+            self.voice.run(seg, &a, &b, done, whole_seg);
             let frames = seg.as_chunks_mut::<CH>().0;
             for (f, o) in frames.iter_mut().zip(old.as_chunks::<CH>().0) {
                 self.fade_left = self.fade_left.saturating_sub(1);
+                if self.fade_left == 0 {
+                    // Over: the new one as it is, not rounded.
+                    break;
+                }
                 let w = 1.0 - self.fade_left as f32 / whole as f32;
                 f[0] = o[0] + (f[0] - o[0]) * w;
                 f[1] = o[1] + (f[1] - o[1]) * w;

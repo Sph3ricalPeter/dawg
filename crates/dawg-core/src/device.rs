@@ -27,7 +27,7 @@ use crate::fx::filter::FilterFx;
 use crate::fx::limiter::LimiterFx;
 use crate::fx::reverb::ReverbFx;
 use crate::fx::utility::UtilFx;
-use crate::fx::{Field, Fx, Io, Unit};
+use crate::fx::{Field, Fx, Io, Scale, Unit};
 
 pub use crate::fx::compressor::CompParams;
 pub use crate::fx::delay::DelayParams;
@@ -50,7 +50,9 @@ pub trait Effect: Send {
     fn process(&mut self, params: &DeviceParams, io: &mut Io) -> f32;
 }
 
-/// One setting of a device kind, for docs and history: see [`Field`].
+/// One control: a setting of a device kind (see [`Field`]) or one of a
+/// channel's own ([`crate::automation::VOLUME`] and its neighbours). For
+/// docs, history, and mapping a knob's travel to a value and back.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct FieldInfo {
     pub name: &'static str,
@@ -58,9 +60,78 @@ pub struct FieldInfo {
     pub unit: Unit,
     pub min: f32,
     pub max: f32,
+    pub scale: Scale,
+    /// Whether an automation curve can drive it.
+    pub automatable: bool,
 }
 
 impl FieldInfo {
+    /// The value at `t` of the travel, 0 to 1. For a level it's in dB;
+    /// [`FieldInfo::gain`] is the same thing linear. Real-time safe.
+    pub fn value(&self, t: f64) -> f32 {
+        let t = t.clamp(0.0, 1.0);
+        let (min, max) = (self.min as f64, self.max as f64);
+        match self.scale {
+            // The ends exactly, whatever rounding does in between.
+            _ if t == 0.0 => self.min,
+            _ if t == 1.0 => self.max,
+            Scale::Linear => (min + (max - min) * t) as f32,
+            Scale::Log => (min * (max / min).powf(t)) as f32,
+            Scale::Stepped if self.unit == Unit::Flag => {
+                if t > 0.5 {
+                    1.0
+                } else {
+                    0.0
+                }
+            }
+            Scale::Stepped => (min + (t * (max - min + 1.0)).floor()).min(max) as f32,
+            Scale::Volume => (20.0 * self.gain(t).log10()).max(min) as f32,
+        }
+        .clamp(self.min, self.max)
+    }
+
+    /// How far along its travel `v` is, 0 to 1: the middle of its band for
+    /// a choice. [`FieldInfo::value`] gives `v` back.
+    pub fn travel(&self, v: f32) -> f64 {
+        let v = v.clamp(self.min, self.max) as f64;
+        let (min, max) = (self.min as f64, self.max as f64);
+        let t = match self.scale {
+            Scale::Linear => (v - min) / (max - min),
+            Scale::Log => (v / min).ln() / (max / min).ln(),
+            Scale::Stepped if self.unit == Unit::Flag => {
+                if v != 0.0 {
+                    1.0
+                } else {
+                    0.0
+                }
+            }
+            Scale::Stepped => ((v - min).round() + 0.5) / (max - min + 1.0),
+            Scale::Volume if v <= min => 0.0,
+            Scale::Volume => return self.travel_of_gain(10f64.powf(v / 20.0)),
+        };
+        t.clamp(0.0, 1.0)
+    }
+
+    /// A level's linear gain at `t` of its travel: see [`Scale::Volume`].
+    pub fn gain(&self, t: f64) -> f64 {
+        if t <= UNITY_TRAVEL {
+            (t.max(0.0) / UNITY_TRAVEL).powi(2)
+        } else {
+            let up = (t.min(1.0) - UNITY_TRAVEL) / (1.0 - UNITY_TRAVEL);
+            10f64.powf(self.max as f64 * up / 20.0)
+        }
+    }
+
+    /// Where a linear gain sits on a level's travel.
+    pub fn travel_of_gain(&self, gain: f64) -> f64 {
+        if gain <= 1.0 {
+            UNITY_TRAVEL * gain.max(0.0).sqrt()
+        } else {
+            let up = 20.0 * gain.log10() / self.max as f64;
+            (UNITY_TRAVEL + (1.0 - UNITY_TRAVEL) * up).min(1.0)
+        }
+    }
+
     fn of<P>(f: &Field<P>) -> FieldInfo {
         FieldInfo {
             name: f.name,
@@ -68,9 +139,14 @@ impl FieldInfo {
             unit: f.unit,
             min: f.min,
             max: f.max,
+            scale: f.scale,
+            automatable: f.automatable,
         }
     }
 }
+
+/// Where 0 dB sits on a level's travel.
+pub const UNITY_TRAVEL: f64 = 0.75;
 
 /// The device kinds: `Variant: its effect`, in the order menus list them.
 /// The variant's snake_case name is the kind's tag in project files.
@@ -177,6 +253,27 @@ macro_rules! devices {
                         }
                     })*
                     _ => {}
+                }
+            }
+
+            /// The setting at `field`'s place in the kind's fields.
+            /// Real-time safe.
+            pub(crate) fn field(&self, field: usize) -> f32 {
+                match self {
+                    $(DeviceParams::$Var(p) => <$Fx as Fx>::FIELDS.get(field).map_or(0.0, |f| (f.get)(p)),)*
+                }
+            }
+
+            /// Sets it, as it is: `v` must be in the field's range.
+            /// Real-time safe, and only for kinds whose effect needs no
+            /// [`Fx::prepare`].
+            pub(crate) fn set_field(&mut self, field: usize, v: f32) {
+                match self {
+                    $(DeviceParams::$Var(p) => {
+                        if let Some(f) = <$Fx as Fx>::FIELDS.get(field) {
+                            (f.set)(p, v);
+                        }
+                    })*
                 }
             }
 

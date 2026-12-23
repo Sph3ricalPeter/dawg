@@ -68,6 +68,12 @@ impl Ramp {
         self.left > 0
     }
 
+    /// Frames until it arrives.
+    #[inline]
+    pub fn left(&self) -> u32 {
+        self.left
+    }
+
     /// The value for the next frame.
     #[inline]
     #[allow(clippy::should_implement_trait)]
@@ -131,6 +137,27 @@ pub enum Unit {
     Flag,
     /// One of a few named values; the field's number is its place here.
     Choice(&'static [Choice]),
+    /// Left to right, -1 to 1.
+    Pan,
+}
+
+/// How a control's travel, 0 to 1 as its knob turns, maps to its value.
+/// Knobs and automation curves both go by this: see
+/// [`crate::device::FieldInfo::value`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Scale {
+    /// `min + (max - min) t`
+    Linear,
+    /// `min (max / min)^t`: even steps in pitch, or in ratio.
+    Log,
+    /// Values switched between: a flag is on above 0.5, a choice of N has N
+    /// equal bands.
+    Stepped,
+    /// A level in dB: silence at 0, 0 dB at 0.75 and `max` at 1. Below 0 dB
+    /// the gain is `(t / 0.75)^2`; above it the dB rise in a straight line.
+    /// The volume and send knobs' own law.
+    Volume,
 }
 
 impl Unit {
@@ -167,9 +194,32 @@ pub struct Field<P> {
     pub max: f32,
     pub get: fn(&P) -> f32,
     pub set: fn(&mut P, f32),
+    /// Its knob's travel.
+    pub scale: Scale,
+    /// Whether an automation curve can drive it.
+    pub automatable: bool,
 }
 
-/// A numeric [`Field`]: `field!(Params, "Name", "jsonKey", member, Unit, min, max)`.
+impl<P> Field<P> {
+    /// The same field on a logarithmic knob.
+    pub const fn log(self) -> Self {
+        Field {
+            scale: Scale::Log,
+            ..self
+        }
+    }
+
+    /// The same field, out of automation's reach.
+    pub const fn fixed(self) -> Self {
+        Field {
+            automatable: false,
+            ..self
+        }
+    }
+}
+
+/// A numeric [`Field`]: `field!(Params, "Name", "jsonKey", member, Unit, min, max)`,
+/// on a linear knob unless `.log()`.
 macro_rules! field {
     ($P:ty, $name:literal, $key:literal, $m:ident, $unit:ident, $min:expr, $max:expr) => {
         $crate::fx::Field::<$P> {
@@ -180,6 +230,8 @@ macro_rules! field {
             max: $max,
             get: |p| p.$m,
             set: |p, v| p.$m = v,
+            scale: $crate::fx::Scale::Linear,
+            automatable: true,
         }
     };
 }
@@ -195,6 +247,8 @@ macro_rules! flag {
             max: 1.0,
             get: |p| if p.$m { 1.0 } else { 0.0 },
             set: |p, v| p.$m = v != 0.0,
+            scale: $crate::fx::Scale::Stepped,
+            automatable: true,
         }
     };
 }

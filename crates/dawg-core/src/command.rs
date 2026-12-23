@@ -6,6 +6,7 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
+use crate::automation::{self, AutoPoint, Target};
 use crate::device::{Device, DeviceKind, DeviceParams, MAX_DEVICES};
 use crate::eq::{EqBand, MAX_BANDS};
 use crate::model::{
@@ -231,6 +232,89 @@ pub enum Command {
     SetMasterGain {
         gain_db: f32,
     },
+    /// A new empty automation lane under a track, or at the bottom of the
+    /// timeline.
+    AddAutomationLane {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        under: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+    },
+    /// Move a lane under another track (below the lanes there), or to the
+    /// bottom.
+    MoveAutomationLane {
+        lane: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        under: Option<u64>,
+    },
+    /// Rename a lane, or turn it on or off: off, its clips do nothing.
+    SetAutomationLane {
+        lane: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        on: Option<bool>,
+    },
+    /// A lane and the clips on it.
+    DeleteAutomationLane {
+        lane: u64,
+    },
+    /// A clip that drives `target` over timeline frames `start` to `start +
+    /// length`: flat at the control's own value, or along `points` (see
+    /// [`AutoPoint`]). It goes on `lane`, or left out on a free lane under
+    /// the control's track, made if need be (at the bottom for the master
+    /// and mixer-only channels). Clips on a lane never overlap: where it
+    /// would, it goes to the nearest free lane below, or a new one.
+    AddAutomation {
+        target: Target,
+        start: u64,
+        length: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        lane: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        points: Option<Vec<AutoPoint>>,
+    },
+    /// Replace an automation clip's whole curve, at least one point. They
+    /// are sorted, and values clamped.
+    SetAutomation {
+        clip: u64,
+        points: Vec<AutoPoint>,
+    },
+    /// Point an automation clip at another control.
+    SetAutomationTarget {
+        clip: u64,
+        target: Target,
+    },
+    /// Move an automation clip in time, and to another lane; it makes room
+    /// for itself as [`Command::AddAutomation`] does.
+    MoveAutomation {
+        clip: u64,
+        start: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        lane: Option<u64>,
+    },
+    /// Crop or extend an automation clip, as far as its neighbours on the
+    /// lane. The curve stays put in time: hidden points are kept, and it is
+    /// flat past its ends.
+    TrimAutomation {
+        clip: u64,
+        start: u64,
+        length: u64,
+    },
+    /// Cut an automation clip in two at timeline frame `at`; both halves
+    /// play as before.
+    SplitAutomation {
+        clip: u64,
+        at: u64,
+    },
+    /// Copy an automation clip to just after itself. The copy's curve is
+    /// its own.
+    DuplicateAutomation {
+        clip: u64,
+    },
+    DeleteAutomation {
+        clip: u64,
+    },
     /// Several edits as one: all apply or none do. `label` names the step
     /// in the history ("Envelope: Swell", "AI: build riser").
     Batch {
@@ -367,6 +451,28 @@ impl Command {
             Command::MoveTrack { .. } => "Move track",
             Command::SetTrackColor { .. } => "Track colour",
             Command::SetTrackCategory { .. } => "Track category",
+            Command::AddAutomationLane { .. } => "Add automation lane",
+            Command::MoveAutomationLane { .. } => "Move automation lane",
+            Command::SetAutomationLane {
+                name: None,
+                on: Some(true),
+                ..
+            } => "Automation lane on",
+            Command::SetAutomationLane {
+                name: None,
+                on: Some(false),
+                ..
+            } => "Automation lane off",
+            Command::SetAutomationLane { .. } => "Rename automation lane",
+            Command::DeleteAutomationLane { .. } => "Delete automation lane",
+            Command::AddAutomation { .. } => "Automate",
+            Command::SetAutomation { .. } => "Automation",
+            Command::SetAutomationTarget { .. } => "Automation target",
+            Command::MoveAutomation { .. } => "Move automation",
+            Command::TrimAutomation { .. } => "Trim automation",
+            Command::SplitAutomation { .. } => "Split automation",
+            Command::DuplicateAutomation { .. } => "Duplicate automation",
+            Command::DeleteAutomation { .. } => "Delete automation",
             Command::Batch { label: Some(l), .. } => return l.clone(),
             Command::Batch { commands, .. } => {
                 let Some(first) = commands.first() else {
@@ -386,6 +492,33 @@ impl Command {
         s.into()
     }
 
+    /// The label, with the control an automation edit is about: "Automate
+    /// Reverb Mix", "Automation: Reverb Mix". `project` is the one before
+    /// the edit.
+    pub fn label_in(&self, project: &Project) -> String {
+        let of_clip = |id: u64| {
+            project
+                .automation_clips()
+                .find(|(_, c)| c.id == id)
+                .map(|(_, c)| c.target)
+        };
+        let (target, sep) = match self {
+            Command::AddAutomation { target, .. } => (Some(*target), " "),
+            Command::SetAutomationTarget { target, .. } => (Some(*target), ": "),
+            Command::SetAutomation { clip, .. }
+            | Command::MoveAutomation { clip, .. }
+            | Command::TrimAutomation { clip, .. }
+            | Command::SplitAutomation { clip, .. }
+            | Command::DuplicateAutomation { clip }
+            | Command::DeleteAutomation { clip } => (of_clip(*clip), ": "),
+            _ => (None, ""),
+        };
+        match target.and_then(|t| project.target_name(t)) {
+            Some(name) => format!("{}{sep}{}", self.label(), name.join(" ")),
+            None => self.label(),
+        }
+    }
+
     pub fn apply(&self, project: &Project) -> Result<Project, CommandError> {
         let mut p = project.clone();
         self.apply_in_place(&mut p)?;
@@ -393,6 +526,8 @@ impl Command {
     }
 
     pub(crate) fn apply_in_place(&self, p: &mut Project) -> Result<(), CommandError> {
+        // Whatever was worked out for the project no longer holds.
+        p.worked_out = Default::default();
         match self {
             Command::TrimClip {
                 clip,
@@ -587,6 +722,7 @@ impl Command {
                 let t = track_index(p, *track)?;
                 let id = p.tracks.remove(t).id;
                 unlink(p, id);
+                automation::unhook(p, id);
             }
             Command::DuplicateTrack { track } => {
                 let t = track_index(p, *track)?;
@@ -680,6 +816,7 @@ impl Command {
             Command::RemoveDevice { device } => {
                 let (c, i) = device_index(p, *device)?;
                 chain_mut(p, c)?.remove(i);
+                automation::prune(p);
             }
             Command::SetSidechain { device, from } => {
                 let (c, i) = device_index(p, *device)?;
@@ -719,6 +856,7 @@ impl Command {
                 if sends.len() == before {
                     return err(format!("channel {from} doesn't send to {to}"));
                 }
+                automation::prune(p);
             }
             Command::RenameTrack { track, name } => {
                 let t = track_index(p, *track)?;
@@ -799,6 +937,38 @@ impl Command {
                 }
                 crate::category::set(&mut p.tracks, i, category.as_deref());
             }
+            Command::AddAutomationLane { under, name } => {
+                automation::add_lane(p, *under, name.as_deref())?;
+            }
+            Command::MoveAutomationLane { lane, under } => {
+                automation::move_lane(p, *lane, *under)?;
+            }
+            Command::SetAutomationLane { lane, name, on } => {
+                automation::set_lane(p, *lane, name.as_deref(), *on)?;
+            }
+            Command::DeleteAutomationLane { lane } => automation::delete_lane(p, *lane)?,
+            Command::AddAutomation {
+                target,
+                start,
+                length,
+                lane,
+                points,
+            } => automation::add(p, *target, *start, *length, *lane, points.as_deref())?,
+            Command::SetAutomation { clip, points } => automation::set_points(p, *clip, points)?,
+            Command::SetAutomationTarget { clip, target } => {
+                automation::set_target(p, *clip, *target)?;
+            }
+            Command::MoveAutomation { clip, start, lane } => {
+                automation::move_clip(p, *clip, *start, *lane)?;
+            }
+            Command::TrimAutomation {
+                clip,
+                start,
+                length,
+            } => automation::trim(p, *clip, *start, *length)?,
+            Command::SplitAutomation { clip, at } => automation::split(p, *clip, *at)?,
+            Command::DuplicateAutomation { clip } => automation::duplicate(p, *clip)?,
+            Command::DeleteAutomation { clip } => automation::delete(p, *clip)?,
             Command::SetTempo { bpm } => {
                 if !bpm.is_finite() {
                     return err("tempo must be a number");

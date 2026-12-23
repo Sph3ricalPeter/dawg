@@ -20,7 +20,7 @@
 //! 4 adds `masterGain`; 5 adds `bpm` and track `color`; 6 adds track
 //! `category`; 7 adds track `chain`, `sends` and `lane` and the
 //! `masterChain` (a version 2 to 6 track `eq` opens as an EQ device); 8 adds
-//! the limiter, reverb and delay device kinds.
+//! the limiter, reverb and delay device kinds; 9 adds `automationLanes`.
 
 use std::fmt;
 use std::io;
@@ -28,12 +28,13 @@ use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::automation::AutoLane;
 use crate::device::DeviceEntry;
 use crate::eq::EqBand;
 use crate::model::{EnvPoint, FadeCurve, Project, Send, DEFAULT_BPM};
 
 /// The format this build writes, and the newest it reads.
-pub const FORMAT_VERSION: u32 = 8;
+pub const FORMAT_VERSION: u32 = 9;
 /// File extension, without the dot.
 pub const EXTENSION: &str = "dawg";
 /// The `format` tag, so a stray JSON file isn't taken for a project.
@@ -61,6 +62,9 @@ pub struct ProjectFile {
     pub master_chain: Vec<DeviceEntry>,
     pub sources: Vec<SourceEntry>,
     pub tracks: Vec<TrackEntry>,
+    /// Rows of automation; points hold travel, 0 to 1.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub automation_lanes: Vec<AutoLane>,
 }
 
 /// An audio file the clips play.
@@ -262,6 +266,7 @@ impl ProjectFile {
             bpm: project.bpm,
             master_chain: project.master_chain.iter().map(DeviceEntry::of).collect(),
             sources,
+            automation_lanes: project.automation_lanes.clone(),
             tracks: project
                 .tracks
                 .iter()
@@ -412,6 +417,7 @@ mod tests {
     #[test]
     fn looks_next_to_the_project_first() {
         let f = ProjectFile {
+            automation_lanes: Vec::new(),
             format: FORMAT_TAG.into(),
             version: 1,
             saved_by: String::new(),

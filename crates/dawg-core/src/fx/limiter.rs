@@ -115,7 +115,8 @@ impl Fx for LimiterFx {
             Ms,
             1.0,
             2000.0
-        ),
+        )
+        .log(),
         field!(
             LimiterParams,
             "Lookahead",
@@ -124,7 +125,8 @@ impl Fx for LimiterFx {
             Ms,
             0.0,
             MAX_LOOKAHEAD_MS
-        ),
+        )
+        .fixed(),
         field!(
             LimiterParams,
             "Duck threshold",
@@ -142,7 +144,8 @@ impl Fx for LimiterFx {
             Ms,
             0.1,
             100.0
-        ),
+        )
+        .log(),
         field!(
             LimiterParams,
             "Duck depth",

@@ -64,8 +64,8 @@ impl Fx for CompFx {
             -60.0,
             0.0
         ),
-        field!(CompParams, "Ratio", "ratio", ratio, Ratio, 1.0, 20.0),
-        field!(CompParams, "Attack", "attackMs", attack_ms, Ms, 0.05, 200.0),
+        field!(CompParams, "Ratio", "ratio", ratio, Ratio, 1.0, 20.0).log(),
+        field!(CompParams, "Attack", "attackMs", attack_ms, Ms, 0.05, 200.0).log(),
         field!(
             CompParams,
             "Release",
@@ -74,7 +74,8 @@ impl Fx for CompFx {
             Ms,
             5.0,
             2000.0
-        ),
+        )
+        .log(),
         field!(CompParams, "Knee", "kneeDb", knee_db, DbSpan, 0.0, 24.0),
         field!(CompParams, "Makeup", "makeupDb", makeup_db, Db, -12.0, 24.0),
         field!(CompParams, "Mix", "mix", mix, Percent, 0.0, 1.0),

@@ -5,9 +5,12 @@
 
 use std::sync::Arc;
 
-use dawg_core::device::{CompParams, DelayParams, LimiterParams, ReverbParams, UtilityParams};
+use dawg_core::device::{
+    CompParams, DelayParams, FilterParams, LimiterParams, ReverbParams, UtilityParams,
+};
 use dawg_core::{
-    BandKind, Clip, Device, DeviceParams, EnvPoint, EqBand, Project, Send, Source, Track, MASTER,
+    AutoPoint, AutoShape, BandKind, Clip, Command, Device, DeviceParams, EnvPoint, EqBand,
+    ParamKey, Project, Send, Source, Target, Track, MASTER,
 };
 
 pub const RATE: u32 = 48_000;
@@ -258,7 +261,182 @@ pub fn scenes() -> Vec<Scene> {
             project: Arc::new(effects()),
             frames: 9600,
         },
+        Scene {
+            name: "automation_sweep",
+            project: Arc::new(sweeping()),
+            frames: 9600,
+        },
+        Scene {
+            name: "automation_hold_step",
+            project: Arc::new(stepping()),
+            frames: 9600,
+        },
     ]
+}
+
+/// An automation clip from (frame, travel, shape, tension) points.
+fn automate(p: &mut Project, target: Target, start: u64, points: &[(u64, f64, AutoShape, f64)]) {
+    let add = Command::AddAutomation {
+        target,
+        start,
+        length: points.last().map_or(0, |p| p.0),
+        lane: None,
+        points: Some(
+            points
+                .iter()
+                .map(|&(at, value, shape, tension)| AutoPoint {
+                    shape,
+                    tension,
+                    ..AutoPoint::new(at, value)
+                })
+                .collect(),
+        ),
+    };
+    *p = add.apply(p).expect("the control exists");
+}
+
+fn param(device: u64, key: &str) -> Target {
+    Target::DeviceParam {
+        device,
+        param: ParamKey::new(key).expect("a control"),
+    }
+}
+
+/// Noise through a filter whose cutoff sweeps down on a bend and up on an S,
+/// its resonance rising, while the pan and the master volume move; the
+/// track also sends into a reverb, its level, mix and damping automated.
+fn sweeping() -> Project {
+    use AutoShape::{Curve, S};
+    let mut p = Project::with_tracks(
+        RATE,
+        vec![
+            Track {
+                id: 1,
+                clips: vec![Clip::new(mono(noise(9000, 5, 0.5)), 0)],
+                chain: vec![Device::new(
+                    10,
+                    DeviceParams::Filter(FilterParams::default()),
+                    RATE,
+                )],
+                sends: vec![Send::master(), Send { to: 2, gain: 0.3 }],
+                ..Track::default()
+            },
+            Track {
+                id: 2,
+                lane: false,
+                chain: vec![Device::new(
+                    11,
+                    DeviceParams::Reverb(ReverbParams::default()),
+                    RATE,
+                )],
+                ..Track::default()
+            },
+        ],
+    );
+    p.next_id = 100;
+    let cutoff = [
+        (0, 1.0, Curve, 0.3),
+        (4000, 0.4, S, 0.0),
+        (9000, 0.8, Curve, 0.0),
+    ];
+    automate(&mut p, param(10, "cutoffHz"), 300, &cutoff);
+    let line = |to: u64, a, b| [(0, a, Curve, 0.0), (to, b, Curve, 0.0)];
+    automate(&mut p, param(10, "q"), 0, &line(6000, 0.1, 0.7));
+    automate(
+        &mut p,
+        Target::Pan { channel: 1 },
+        1000,
+        &line(7000, 0.5, 0.1),
+    );
+    automate(
+        &mut p,
+        Target::Volume { channel: 0 },
+        5000,
+        &line(4000, 0.75, 0.5),
+    );
+    automate(
+        &mut p,
+        Target::Send { from: 1, to: 2 },
+        0,
+        &line(8000, 0.2, 0.9),
+    );
+    automate(&mut p, param(11, "mix"), 0, &line(5000, 0.0, 1.0));
+    automate(&mut p, param(11, "dampHz"), 0, &line(9000, 0.9, 0.2));
+    p
+}
+
+/// Holds and stairs: a volume that steps, a filter that changes type, and a
+/// device switched off and on.
+fn stepping() -> Project {
+    use AutoShape::{Curve, Hold, Stairs};
+    let mut p = Project::with_tracks(
+        RATE,
+        vec![Track {
+            id: 1,
+            clips: vec![Clip::new(mono(triangle(9600, 218, 0.7)), 0)],
+            chain: vec![
+                Device::new(
+                    10,
+                    DeviceParams::Filter(FilterParams {
+                        cutoff_hz: 900.0,
+                        ..FilterParams::default()
+                    }),
+                    RATE,
+                ),
+                Device::new(
+                    11,
+                    DeviceParams::Utility(UtilityParams {
+                        gain_db: -9.0,
+                        ..UtilityParams::default()
+                    }),
+                    RATE,
+                ),
+            ],
+            ..Track::default()
+        }],
+    );
+    p.next_id = 100;
+    let volume = [
+        (0, 0.75, Hold, 0.0),
+        (2500, 0.3, Hold, 0.0),
+        (4500, 0.75, Stairs, 0.0),
+        (9000, 0.2, Curve, 0.0),
+    ];
+    automate(&mut p, Target::Volume { channel: 1 }, 100, &volume);
+    let kind = [(0, 0.1, Hold, 0.0), (6000, 0.4, Curve, 0.0)];
+    automate(&mut p, param(10, "type"), 0, &kind);
+    let power = [
+        (0, 1.0, Hold, 0.0),
+        (3500, 0.0, Hold, 0.0),
+        (7000, 1.0, Curve, 0.0),
+    ];
+    automate(&mut p, Target::DeviceOn { device: 11 }, 0, &power);
+    p
+}
+
+/// A gain and a filter that end their clip far from where they start it, to
+/// loop across the clip's end: frames 1000 to 6000.
+#[allow(dead_code)]
+pub fn looping() -> Project {
+    use AutoShape::Curve;
+    let mut p = Project::with_tracks(
+        RATE,
+        vec![Track {
+            id: 1,
+            clips: vec![Clip::new(mono(noise(9600, 12, 0.5)), 0)],
+            chain: vec![Device::new(
+                10,
+                DeviceParams::Filter(FilterParams::default()),
+                RATE,
+            )],
+            ..Track::default()
+        }],
+    );
+    p.next_id = 100;
+    let line = |a, b| [(0, a, Curve, 0.0), (4200, b, Curve, 0.0)];
+    automate(&mut p, Target::Volume { channel: 1 }, 1300, &line(0.2, 0.8));
+    automate(&mut p, param(10, "cutoffHz"), 1300, &line(0.9, 0.3));
+    p
 }
 
 fn band(kind: BandKind, freq: f32, gain_db: f32, slope: u8) -> EqBand {

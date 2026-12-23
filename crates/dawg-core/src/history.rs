@@ -6,6 +6,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::automation::AutoClip;
 use crate::command::gain_to_db;
 use crate::device::{Device, DeviceParams};
 use crate::eq::{BandKind, EqBand};
@@ -403,7 +404,172 @@ fn diff(b: &Project, a: &Project, name: &dyn Fn(u64) -> String) -> Vec<Change> {
             }
         }
     }
+    automation_diff(b, a, rate, &mut out);
     out
+}
+
+/// Automation: "Pad › Automate Reverb Mix", "Pad › Automation: Reverb Mix".
+/// What went because its control or its track did is part of that edit, and
+/// left out.
+fn automation_diff(b: &Project, a: &Project, rate: u32, out: &mut Vec<Change>) {
+    if b.automation_lanes == a.automation_lanes {
+        return;
+    }
+    let t = |f: u64| fmt_time(f, rate);
+    let span = |c: &AutoClip| format!("{}–{}", t(c.start), t(c.end()));
+    // A clip's change, named from the project it is in.
+    let clip = |p: &Project, c: &AutoClip, what: &str, kind, field, text, nudge| {
+        let channel = p.target_channel(c.target).and_then(|id| p.track(id));
+        let control = p.target_name(c.target).unwrap_or_default().join(" ");
+        Change {
+            kind,
+            place: vec![
+                channel.map_or("Master".into(), |t| t.name.clone()),
+                format!("{what} {control}"),
+            ],
+            field,
+            text,
+            nudge,
+            on_track: channel.is_some(),
+        }
+    };
+    let lane = |what: &str, field, text| Change {
+        kind: "envelope",
+        place: vec![what.into()],
+        field,
+        text,
+        nudge: false,
+        on_track: false,
+    };
+    let find = |p: &Project, id: u64| {
+        p.automation_clips()
+            .find(|(_, c)| c.id == id)
+            .map(|(l, c)| (l.id, c.clone()))
+    };
+    let mut split = Vec::new();
+    for (_, c) in a.automation_clips() {
+        if find(b, c.id).is_some() {
+            continue;
+        }
+        let left = a.automation_clips().map(|(_, l)| l).find(|l| {
+            l.target == c.target
+                && l.end() == c.start
+                && find(b, l.id).is_some_and(|(_, o)| o.start == l.start && o.end() == c.end())
+        });
+        let (what, kind, text) = match left {
+            Some(l) => {
+                split.push(l.id);
+                ("Split automation:", "split", format!("at {}", t(c.start)))
+            }
+            None => ("Automate", "envelope", span(c)),
+        };
+        out.push(clip(a, c, what, kind, "automation", text, false));
+    }
+    for (l, c) in b.automation_clips() {
+        if let Some((now, n)) = find(a, c.id) {
+            if split.contains(&c.id) {
+                continue;
+            }
+            if n.target != c.target {
+                let was = b.target_label(c.target).unwrap_or_default();
+                let text = arrow(was, a.target_label(n.target).unwrap_or_default());
+                out.push(clip(
+                    a,
+                    &n,
+                    "Automation:",
+                    "envelope",
+                    "target",
+                    text,
+                    false,
+                ));
+            }
+            if n.length != c.length {
+                let text = arrow(span(c), span(&n));
+                out.push(clip(a, &n, "Trim automation:", "trim", "trim", text, true));
+            } else if n.start != c.start {
+                let text = arrow(t(c.start), t(n.start));
+                out.push(clip(a, &n, "Move automation:", "move", "move", text, true));
+            } else if n.points != c.points {
+                let text = match n.points.len() {
+                    1 => "1 point".to_string(),
+                    k => format!("{k} points"),
+                };
+                out.push(clip(
+                    a,
+                    &n,
+                    "Automation:",
+                    "envelope",
+                    "points",
+                    text,
+                    false,
+                ));
+            } else if now != l.id && a.automation_lanes.iter().any(|x| x.id == l.id) {
+                let text = "To another lane".into();
+                out.push(clip(a, &n, "Move automation:", "move", "lane", text, false));
+            }
+        } else if a.target_name(c.target).is_some()
+            && a.automation_lanes.iter().any(|x| x.id == l.id)
+        {
+            let text = span(c);
+            out.push(clip(
+                b,
+                c,
+                "Delete automation:",
+                "delete",
+                "automation",
+                text,
+                false,
+            ));
+        }
+    }
+    for l in &b.automation_lanes {
+        let Some(n) = a.automation_lanes.iter().find(|x| x.id == l.id) else {
+            // Gone with its track, or on its own.
+            if l.under.is_none_or(|id| a.track(id).is_some()) {
+                let text = match l.clips.len() {
+                    0 => l.name.clone(),
+                    1 => format!("{}, 1 clip", l.name),
+                    k => format!("{}, {k} clips", l.name),
+                };
+                out.push(Change {
+                    kind: "delete",
+                    ..lane("Delete automation lane", "lane", text)
+                });
+            }
+            continue;
+        };
+        if l.name != n.name {
+            let text = arrow(l.name.clone(), n.name.clone());
+            out.push(lane("Automation lane", "name", text));
+        }
+        if l.on != n.on {
+            let text = arrow(on_off(l.on), on_off(n.on));
+            out.push(lane("Automation lane", "on", format!("{} {text}", n.name)));
+        }
+        if l.under != n.under && l.under.is_none_or(|id| a.track(id).is_some()) {
+            let under = |p: &Project, id: Option<u64>| {
+                id.and_then(|id| p.track(id))
+                    .map_or("Bottom".to_string(), |t| t.name.clone())
+            };
+            out.push(Change {
+                kind: "move",
+                ..lane(
+                    "Move automation lane",
+                    "under",
+                    arrow(under(b, l.under), under(a, n.under)),
+                )
+            });
+        }
+    }
+    // A lane made for a clip goes without saying.
+    for l in &a.automation_lanes {
+        if !b.automation_lanes.iter().any(|x| x.id == l.id) && l.clips.is_empty() {
+            out.push(Change {
+                kind: "add",
+                ..lane("Add automation lane", "lane", l.name.clone())
+            });
+        }
+    }
 }
 
 /// "Drums › kick › Fades": a clip's place under its track. The clip's name
@@ -550,7 +716,7 @@ fn track_diff(b: &Track, a: &Track, names: &BTreeMap<u64, String>, out: &mut Vec
 type Push<'a> = dyn FnMut(&'static str, &[&str], &'static str, String, bool) + 'a;
 
 /// Each device's name in a chain: "EQ", "EQ 2" for a second one.
-fn device_names(chain: &[Device]) -> Vec<String> {
+pub(crate) fn device_names(chain: &[Device]) -> Vec<String> {
     chain
         .iter()
         .enumerate()
@@ -677,7 +843,7 @@ fn device_icon(d: &Device) -> &'static str {
 }
 
 /// A setting's value as the history shows it.
-fn fmt_unit(unit: Unit, v: f32) -> String {
+pub(crate) fn fmt_unit(unit: Unit, v: f32) -> String {
     match unit {
         Unit::Db => fmt_db(v),
         Unit::DbSpan => format!("{} dB", trim(v)),
@@ -690,6 +856,7 @@ fn fmt_unit(unit: Unit, v: f32) -> String {
         Unit::Number => format!("{}", (v * 1000.0).round() / 1000.0),
         Unit::Resonance => format!("{}%", (resonance_share(v) * 100.0).round()),
         Unit::Flag => on_off(v != 0.0),
+        Unit::Pan => fmt_pan(v),
         Unit::Choice(all) => all
             .get(v as usize)
             .map_or_else(String::new, |c| c.name.to_string()),

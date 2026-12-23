@@ -23,6 +23,7 @@ use std::sync::{Arc, OnceLock};
 
 use serde::{Deserialize, Serialize};
 
+use crate::automation::{self, AutoClip, Target};
 use crate::command::{fit_fades, gain_to_db, Command, CommandError};
 use crate::device::{Device, DeviceEntry, MAX_DEVICES};
 use crate::file::{AudioFile, Codec, FileError};
@@ -217,9 +218,12 @@ pub struct SessionState {
     pub master_chain: Vec<DeviceEntry>,
     /// Tempo of the bars-and-beats grid.
     pub bpm: f64,
+    /// Rows of automation, from the top of the timeline down.
+    pub automation_lanes: Vec<AutoLaneState>,
     pub sources: Vec<SourceState>,
-    /// Timeline frames from the first clip heard to the end of the last:
-    /// what a mixdown covers. Both 0 when nothing is heard.
+    /// Timeline frames from the first clip heard to the end of the last (or
+    /// of the last automation clip): what a mixdown covers. Both 0 when
+    /// nothing is heard.
     pub start: u64,
     pub end: u64,
     /// Frames the mix rings on after the last clip (reverb and delay
@@ -260,6 +264,27 @@ pub struct TrackState {
     pub chain: Vec<DeviceEntry>,
     /// Where its output goes (0 is the master).
     pub sends: Vec<SendState>,
+}
+
+/// An automation lane, as the UI shows it.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AutoLaneState {
+    pub id: u64,
+    pub name: String,
+    pub on: bool,
+    /// The track it sits under; `None` is the bottom of the timeline.
+    pub under: Option<u64>,
+    pub clips: Vec<AutoClipState>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AutoClipState {
+    #[serde(flatten)]
+    pub clip: AutoClip,
+    /// What it drives, by name: "C2 Pad · Reverb · Mix".
+    pub name: String,
 }
 
 /// One of a channel's sends, as the UI shows it.
@@ -316,6 +341,11 @@ fn isolate(p: &mut Project, id: u64) {
         .filter(|t| t.id == id || p.feeds(t.id, id))
         .map(|t| t.id)
         .collect();
+    // On its own the channel is heard at full send, whatever a curve says.
+    for l in &mut p.automation_lanes {
+        l.clips
+            .retain(|c| !matches!(c.target, Target::Send { from, .. } if from == id));
+    }
     for t in &mut p.tracks {
         t.solo = false;
         if t.id == id {
@@ -673,6 +703,12 @@ impl Session {
         for s in &file.sources {
             top = top.max(s.id + 1);
         }
+        for l in &file.automation_lanes {
+            top = top.max(l.id + 1);
+            for c in &l.clips {
+                top = top.max(c.id + 1);
+            }
+        }
         project.next_id = top;
         // Before chains: a track EQ that does something becomes an EQ
         // device at the start of the chain.
@@ -702,6 +738,7 @@ impl Session {
         for d in &mut project.master_chain {
             d.sidechain = d.sidechain.filter(|&s| s != MASTER && known(s));
         }
+        automation::restore(&mut project, file.automation_lanes.clone());
         project.bpm = if file.bpm.is_finite() {
             file.bpm.clamp(MIN_BPM, MAX_BPM)
         } else {
@@ -835,6 +872,7 @@ impl Session {
         let (track, clip) = clips.next()?;
         let alone = clips.next().is_none();
         (alone
+            && p.automation_clips().next().is_none()
             && clip.source.id() == origin.source
             && !clip.retimed()
             && !track.chain.iter().any(|d| d.active())
@@ -912,6 +950,24 @@ impl Session {
                         .collect(),
                 })
                 .collect(),
+            automation_lanes: p
+                .lanes_in_order()
+                .into_iter()
+                .map(|l| AutoLaneState {
+                    id: l.id,
+                    name: l.name.clone(),
+                    on: l.on,
+                    under: l.under,
+                    clips: l
+                        .clips
+                        .iter()
+                        .map(|c| AutoClipState {
+                            clip: c.clone(),
+                            name: p.target_label(c.target).unwrap_or_default(),
+                        })
+                        .collect(),
+                })
+                .collect(),
             sources: self
                 .sources
                 .iter()
@@ -944,7 +1000,7 @@ impl Session {
     /// [`Session::end_gesture`].
     pub fn apply(&mut self, cmd: &Command, transient: bool) -> Result<(), CommandError> {
         let next = cmd.apply(&self.project)?;
-        self.commit(next, transient, cmd.label());
+        self.commit(next, transient, cmd.label_in(&self.project));
         Ok(())
     }
 
@@ -1134,7 +1190,8 @@ impl Session {
             let rate = file.sample_rate();
             // A new project takes the rate of the first file put in it.
             if self.origin.is_none() && p.sources.is_empty() && p.clips().next().is_none() {
-                p.sample_rate = rate;
+                let was = std::mem::replace(&mut p.sample_rate, rate);
+                automation::change_rate(&mut p, was, rate);
                 for t in &mut p.tracks {
                     for d in &mut t.chain {
                         *d = d.at_rate(rate);
@@ -1233,11 +1290,10 @@ impl Session {
             }
         };
         let stereo = render(self.project.clone(), start, (end - start) as usize);
-        let mono = p
-            .tracks
-            .iter()
-            .filter(|t| p.audible(t))
-            .all(|t| t.pan == 0.0 && t.clips.iter().all(|c| c.source.channels() == 1));
+        let panned = |channel| p.automation_of(Target::Pan { channel }).next().is_some();
+        let mono = p.tracks.iter().filter(|t| p.audible(t)).all(|t| {
+            t.pan == 0.0 && !panned(t.id) && t.clips.iter().all(|c| c.source.channels() == 1)
+        });
         if mono {
             Ok((1, stereo.iter().step_by(OUT_CHANNELS).copied().collect()))
         } else {
@@ -2366,6 +2422,102 @@ mod tests {
             .tracks
             .iter()
             .all(|t| t.sends == [Send::master()] && t.lane));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn automate(target: Target, values: &[(u64, f64)]) -> Command {
+        Command::AddAutomation {
+            target,
+            start: 0,
+            length: values.last().map_or(0, |v| v.0),
+            lane: None,
+            points: Some(
+                values
+                    .iter()
+                    .map(|&(at, v)| crate::AutoPoint::new(at, v))
+                    .collect(),
+            ),
+        }
+    }
+
+    #[test]
+    fn automation_is_undone_saved_and_recovered() {
+        let dir = temp_dir("automation");
+        let path = dir.join("kick.wav");
+        fs::write(&path, session(4000).origin.unwrap().file.bytes()).unwrap();
+        let mut s = Session::open(&path).unwrap();
+        // Without any, a project file doesn't mention it.
+        let bare = String::from_utf8(s.snapshot(&dir.join("x.dawg"))).unwrap();
+        assert!(!bare.contains("automationLanes"));
+        assert!(s.simple_clip().is_some());
+
+        s.apply(
+            &Command::AddDevice {
+                channel: TRACK,
+                kind: crate::DeviceKind::Reverb,
+                index: None,
+                params: None,
+            },
+            false,
+        )
+        .unwrap();
+        let device = s.project().track(TRACK).unwrap().chain[0].id;
+        let volume = Target::Volume { channel: TRACK };
+        let mix = Target::DeviceParam {
+            device,
+            param: crate::ParamKey::new("mix").unwrap(),
+        };
+        s.apply(&automate(volume, &[(0, 0.75), (3000, 0.2)]), false)
+            .unwrap();
+        s.apply(&automate(mix, &[(0, 0.0), (3000, 0.5)]), false)
+            .unwrap();
+        assert!(s.simple_clip().is_none(), "exports as a mixdown");
+        assert!(s.dirty());
+        let st = s.state();
+        assert_eq!(st.automation_lanes.len(), 2);
+        assert_eq!(
+            st.automation_lanes[1].clips[0].name,
+            "C1 Track 1 · Reverb · Mix"
+        );
+        assert_eq!(st.history.last().unwrap().kind, "envelope");
+
+        // What it was on goes, and an undo brings both back.
+        let before = s.project().automation_lanes.clone();
+        s.apply(&Command::RemoveDevice { device }, false).unwrap();
+        assert_eq!(s.project().automation_clips().count(), 1);
+        assert!(s.undo());
+        assert_eq!(s.project().automation_lanes, before);
+        assert!(s.redo());
+        assert_eq!(s.project().automation_clips().count(), 1);
+        s.undo();
+
+        let whole = s.mixdown(None).unwrap();
+        let snap = dir.join("auto.dawg");
+        fs::write(&snap, s.snapshot(&snap)).unwrap();
+        let r = Session::recover(&snap, None).unwrap();
+        assert!(r.dirty());
+        assert_eq!(r.project().automation_lanes, before);
+        assert_eq!(r.mixdown(None).unwrap(), whole);
+
+        let saved = dir.join("song.dawg");
+        s.save_project(&saved).unwrap();
+        assert!(!s.dirty());
+        let mut r = Session::open_project(&saved).unwrap();
+        assert!(!r.dirty());
+        assert_eq!(r.project().automation_lanes, before);
+        assert_eq!(r.mixdown(None).unwrap(), whole);
+        // Ids carry on after the ones in the file.
+        let used = before
+            .iter()
+            .flat_map(|l| l.clips.iter().map(|c| c.id).chain([l.id]));
+        let most = used.max().unwrap();
+        r.apply(
+            &automate(Target::Pan { channel: TRACK }, &[(0, 0.0), (3000, 1.0)]),
+            false,
+        )
+        .unwrap();
+        let new = r.project().automation_of(Target::Pan { channel: TRACK });
+        assert!(new.into_iter().next().unwrap().id > most);
         let _ = fs::remove_dir_all(&dir);
     }
 

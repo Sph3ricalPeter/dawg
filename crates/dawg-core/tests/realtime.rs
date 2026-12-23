@@ -282,3 +282,85 @@ fn a_swept_filter_does_not_allocate() {
         drop(old);
     }
 }
+
+/// Everything automated at once (settings, power, volumes, pan, a send),
+/// played, looped, edited, overridden, stopped.
+#[test]
+fn automation_does_not_allocate() {
+    use dawg_core::player::{player, PlayerMsg, MAX_OVERRIDES};
+    use dawg_core::{Command, Target};
+    use std::sync::Arc;
+
+    let scenes = common::scenes();
+    let automated = scenes.iter().filter(|s| s.name.starts_with("automation"));
+    for scene in automated {
+        let p = &scene.project;
+        let clips: Vec<_> = p
+            .automation_clips()
+            .map(|(_, c)| (c.id, c.target))
+            .collect();
+        assert!(clips.len() >= 3);
+        let frames = scene.frames as u64;
+        let (mut player, mut handle) = player(p.clone(), 44_100, 2);
+        let mut buf = vec![0.0f32; 300 * 2];
+        let mut fill = |what: &str, n: usize| {
+            assert_no_alloc(&format!("{}: {what}", scene.name), || {
+                for _ in 0..n {
+                    player.fill(&mut buf);
+                }
+            });
+        };
+        handle.send(PlayerMsg::Play {
+            from: 100,
+            to: frames,
+            looping: Some(700),
+        });
+        fill("a loop", 80);
+        for &(_, target) in &clips {
+            handle.send(PlayerMsg::Override {
+                target,
+                travel: 0.6,
+            });
+        }
+        fill("overrides", 10);
+        // More than there is room for.
+        for i in 0..MAX_OVERRIDES as u64 {
+            handle.send(PlayerMsg::Override {
+                target: Target::Volume { channel: 500 + i },
+                travel: 0.1,
+            });
+        }
+        fill("too many overrides", 10);
+        handle.send(PlayerMsg::Release(Some(clips[0].1)));
+        fill("one released", 5);
+        handle.send(PlayerMsg::Release(None));
+        fill("all released", 5);
+        // Edited under the playhead, twice in one crossfade, and then all
+        // of it gone.
+        let edits = [
+            Command::DeleteAutomation { clip: clips[0].0 },
+            Command::MoveAutomation {
+                clip: clips[1].0,
+                start: 2000,
+                lane: None,
+            },
+        ];
+        for e in &edits {
+            handle.send(PlayerMsg::Project(Arc::new(e.apply(p).unwrap())));
+        }
+        fill("edits", 10);
+        let mut bare = (**p).clone();
+        bare.automation_lanes.clear();
+        handle.send(PlayerMsg::Project(Arc::new(bare)));
+        fill("no automation", 10);
+        handle.send(PlayerMsg::Project(p.clone()));
+        fill("automation back", 10);
+        handle.send(PlayerMsg::Override {
+            target: clips[0].1,
+            travel: 0.9,
+        });
+        handle.send(PlayerMsg::Stop);
+        fill("a stop", 10);
+        handle.collect();
+    }
+}

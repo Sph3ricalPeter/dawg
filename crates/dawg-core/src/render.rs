@@ -1,8 +1,10 @@
 use std::sync::Arc;
 
+use crate::automation::Target;
 use crate::device::{Device, MAX_DEVICES};
+use crate::follow::{grid_after, held_tail, Follow, Part, Values};
 use crate::fx::{Io, Ramp};
-use crate::model::{Clip, Project, Track, MASTER};
+use crate::model::{side_gains, Clip, Project, Send, Track, MASTER, MAX_TAIL_SECONDS};
 
 /// The mixer always renders interleaved stereo.
 pub const OUT_CHANNELS: usize = 2;
@@ -23,7 +25,7 @@ pub const NO_TAP: u64 = u64::MAX;
 
 /// Frames the graph renders at a time: every channel runs this much before
 /// the channels it sends to.
-const CHUNK: usize = 256;
+pub(crate) const CHUNK: usize = 256;
 const CHUNK_LEN: usize = CHUNK * OUT_CHANNELS;
 
 /// How long a change to a channel's volume, pan, mute, solo or sends, a
@@ -88,11 +90,14 @@ impl DevState {
     }
 
     /// From silence, at the device's settings.
-    fn reset(&mut self, d: &Device, wet: f32) {
+    fn reset(&mut self, d: &Device, vals: Option<&Values>, wet: f32) {
         self.wet.jump(wet);
         self.gr = 0.0;
         self.fx = d.fx_key();
-        d.with_fx(|fx, p| fx.reset(p));
+        let automated = vals.and_then(|v| v.with_params(d, v.start(), |fx, p| fx.reset(p)));
+        if automated.is_none() {
+            d.with_fx(|fx, p| fx.reset(p));
+        }
     }
 }
 
@@ -106,6 +111,10 @@ struct ChanState {
     idle: bool,
     /// Left and right gain: volume and pan, 0 while silent.
     gain: [Ramp; 2],
+    /// Whether it was last heard (not muted or soloed out), and the frame
+    /// the ramp for a change of that ends at, for an automated volume.
+    heard: bool,
+    turned: u64,
     clips: [ClipRamp; CLIP_RAMPS],
     /// Smoothed sends by destination, `nsends` in use. A removed send
     /// stays until it has faded out.
@@ -122,6 +131,8 @@ impl ChanState {
             track: NONE,
             idle: false,
             gain: [Ramp::at(0.0); 2],
+            heard: false,
+            turned: 0,
             clips: [ClipRamp {
                 clip: NO_CLIP,
                 seen: 0,
@@ -134,9 +145,12 @@ impl ChanState {
         }
     }
 
-    /// Starts over for `track`: everything at its target, from silence.
-    fn reset(&mut self, track: &Track, (gl, gr): (f32, f32)) {
+    /// Starts over for `track`: everything at its target (as the chunk
+    /// starts, where it is automated), from silence.
+    fn reset(&mut self, track: &Track, (gl, gr): (f32, f32), heard: bool, vals: Option<&Values>) {
         self.track = track.id;
+        self.heard = heard;
+        self.turned = 0;
         self.idle = false;
         self.gain = [Ramp::at(gl), Ramp::at(gr)];
         for c in &mut self.clips {
@@ -144,20 +158,34 @@ impl ChanState {
         }
         self.nsends = 0;
         for s in track.sends.iter().take(MAX_SENDS) {
-            self.sends[self.nsends] = (s.to, Ramp::at(s.gain));
+            let gain = vals.map_or(s.gain, |v| v.send(track.id, s.to, s.gain, v.start()));
+            self.sends[self.nsends] = (s.to, Ramp::at(gain));
             self.nsends += 1;
         }
     }
 
     /// Follows the channel's sends: each heads for its level, new ones
     /// fade in, removed ones fade out.
-    fn follow_sends(&mut self, track: &Track, ramp: u32) {
+    fn follow_sends(&mut self, track: &Track, ramp: u32, vals: Option<&Values>) {
+        let level = |s: &Send| {
+            let target = Target::Send {
+                from: track.id,
+                to: s.to,
+            };
+            match vals.filter(|v| v.automates(target)) {
+                None => (s.gain, ramp),
+                Some(v) => {
+                    let goal = v.goal(Part::Send(track.id, s.to));
+                    (v.send(track.id, s.to, s.gain, goal), goal.ramp)
+                }
+            }
+        };
         for (to, r) in &mut self.sends[..self.nsends] {
-            let gain = track
+            let (gain, ramp) = track
                 .sends
                 .iter()
                 .find(|s| s.to == *to)
-                .map_or(0.0, |s| s.gain);
+                .map_or((0.0, ramp), level);
             r.set(gain, ramp);
         }
         for s in &track.sends {
@@ -166,7 +194,8 @@ impl ChanState {
             }
             if !self.sends[..self.nsends].iter().any(|(to, _)| *to == s.to) {
                 let mut r = Ramp::at(0.0);
-                r.set(s.gain, ramp);
+                let (gain, ramp) = level(s);
+                r.set(gain, ramp);
                 self.sends[self.nsends] = (s.to, r);
                 self.nsends += 1;
             }
@@ -403,8 +432,18 @@ struct Ctx<'a> {
 
 /// How much of a device is heard once any fade is over.
 #[inline]
-fn wet_of(d: &Device) -> f32 {
-    if d.active() {
+fn wet_of(d: &Device, vals: Option<&Values>) -> f32 {
+    if vals.map_or_else(|| d.active(), |v| v.heard(d, v.goal(Part::Device(d.id)))) {
+        1.0
+    } else {
+        0.0
+    }
+}
+
+/// How much of it is heard as the chunk starts, when nothing played before.
+#[inline]
+fn wet_at_start(d: &Device, vals: Option<&Values>) -> f32 {
+    if vals.map_or_else(|| d.active(), |v| v.heard(d, v.start())) {
         1.0
     } else {
         0.0
@@ -455,10 +494,10 @@ fn free_all(st: &mut ChanState, devs: &mut [DevState]) {
 }
 
 /// Resets the states of a chain's devices, as from silence.
-fn reset_chain(st: &mut ChanState, devs: &mut [DevState], chain: &[Device]) {
-    for d in chain.iter().take(MAX_DEVICES) {
+fn reset_chain(st: &mut ChanState, devs: &mut [DevState], chains: Chains) {
+    for d in chains.now.iter().take(MAX_DEVICES) {
         if let Some((s, _)) = claim(st, devs, d.id) {
-            devs[s].reset(d, wet_of(d));
+            devs[s].reset(d, chains.vals, wet_at_start(d, chains.vals));
         }
     }
 }
@@ -475,7 +514,7 @@ fn chain_live(st: &ChanState, devs: &[DevState], chains: Chains) -> bool {
             .now
             .iter()
             .take(MAX_DEVICES)
-            .any(|d| wet_of(d) != 0.0)
+            .any(|d| wet_of(d, chains.vals) != 0.0)
         || chains
             .old
             .is_some_and(|c| c.iter().any(|d| !chains.now.iter().any(|x| x.id == d.id)))
@@ -495,21 +534,24 @@ fn run_chain(ctx: &mut Ctx, st: &mut ChanState, chains: Chains, shown: bool, buf
             let d = &olds[j];
             j += 1;
             if !now.iter().any(|x| x.id == d.id) {
-                run_device(ctx, st, d, 0.0, shown, false, buf);
+                run_device(ctx, st, d, chains.old_vals, 0.0, shown, false, buf);
             }
         }
         if let Some(d) = now.get(i) {
             let settle = ctx.settle;
-            run_device(ctx, st, d, wet_of(d), shown, settle, buf);
+            let wet = wet_of(d, chains.vals);
+            run_device(ctx, st, d, chains.vals, wet, shown, settle, buf);
         }
     }
 }
 
 /// Runs one device on `buf`, its wet share heading for `wet`.
+#[allow(clippy::too_many_arguments)]
 fn run_device(
     ctx: &mut Ctx,
     st: &mut ChanState,
     d: &Device,
+    vals: Option<&Values>,
     wet: f32,
     shown: bool,
     settle: bool,
@@ -523,15 +565,16 @@ fn run_device(
     if fresh || ds.fx != d.fx_key() || (off && wet != 0.0) {
         // New to the chain, or back from bypass: from silence, fading in
         // unless settling.
-        ds.reset(d, if settle { wet } else { 0.0 });
+        let from = if settle { wet_at_start(d, vals) } else { 0.0 };
+        ds.reset(d, vals, from);
     }
     if settle {
-        ds.wet.jump(wet);
-    } else {
-        ds.wet.set(wet, ctx.ramp);
+        ds.wet.jump(wet_at_start(d, vals));
     }
+    // From a standstill already there, unless its power is automated.
+    ds.wet.set(wet, ctx.ramp);
     if ds.wet.cur != 0.0 || ds.wet.moving() {
-        process_device(ctx, s, d, settle, buf);
+        process_device(ctx, s, d, vals, settle, buf);
     }
     if shown && d.id == ctx.tap_device {
         if let Some(sink) = ctx.tap.as_deref_mut() {
@@ -545,7 +588,14 @@ fn run_device(
 }
 
 /// Runs device `d`, in state `s`, on `buf`.
-fn process_device(ctx: &mut Ctx, s: usize, d: &Device, settle: bool, buf: &mut [f32]) {
+fn process_device(
+    ctx: &mut Ctx,
+    s: usize,
+    d: &Device,
+    vals: Option<&Values>,
+    settle: bool,
+    buf: &mut [f32],
+) {
     let ds = &mut ctx.devs[s];
     let len = buf.len();
     let fading = ds.wet.moving() || ds.wet.cur != 1.0;
@@ -574,7 +624,20 @@ fn process_device(ctx: &mut Ctx, s: usize, d: &Device, settle: bool, buf: &mut [
     };
     // Another renderer in this device's effect (it shouldn't be: see
     // `Project::detached`) leaves the block as it came.
-    if let Some(gr) = d.with_fx(|fx, p| fx.process(p, &mut io)) {
+    let automated = vals.and_then(|v| {
+        // Its settings glide to the curve from where they are, even from a
+        // standstill: reset, they are at the chunk's start.
+        let goal = v.goal(Part::Device(d.id));
+        v.with_params(d, goal, |fx, p| {
+            io.ramp = goal.ramp;
+            fx.process(p, &mut io)
+        })
+    });
+    let gr = match automated {
+        Some(gr) => gr,
+        None => d.with_fx(|fx, p| fx.process(p, &mut io)),
+    };
+    if let Some(gr) = gr {
         ds.gr = ds.gr.min(gr);
     }
     if fading {
@@ -621,8 +684,9 @@ struct ChanMix<'a> {
 /// A new snapshot doesn't step the sound: changes to volume, pan, mute,
 /// solo, sends, clip gain, device settings and the master volume ramp over
 /// [`RAMP_SECONDS`], a changed EQ crossfades over [`EQ_FADE_SECONDS`],
-/// devices fade in and out as they're added, removed or bypassed, and a
-/// track whose clips sound different (moved, trimmed, stretched, faded,
+/// devices fade in and out as they're added, removed or bypassed, automated
+/// controls glide to the new curve over [`RAMP_SECONDS`] (see `follow.rs`
+/// for how curves are followed), and a track whose clips sound different (moved, trimmed, stretched, faded,
 /// enveloped, added, removed, or the track itself added or deleted)
 /// crossfades from the old clips to the new ones over
 /// [`EDIT_FADE_SECONDS`], before its devices so they run on without a
@@ -650,6 +714,9 @@ pub struct Renderer {
     master: Ramp,
     devs: Box<[DevState]>,
     graph: Box<Graph>,
+    /// What automation needs remembered. Taken out while a chunk renders,
+    /// and always put back.
+    follow: Option<Box<Follow>>,
     /// The next block jumps straight to every value instead of ramping.
     settle: bool,
     /// Blocks rendered, to age clip ramps.
@@ -678,10 +745,14 @@ fn same_clips(a: &[Clip], b: &[Clip]) -> bool {
 struct Chains<'a> {
     now: &'a [Device],
     old: Option<&'a [Device]>,
+    /// The automated values of each.
+    vals: Option<&'a Values<'a>>,
+    old_vals: Option<&'a Values<'a>>,
 }
 
 impl Renderer {
     pub fn new(project: Arc<Project>, pos: u64) -> Self {
+        project.prepare();
         let mut r = Self {
             project,
             from: None,
@@ -696,6 +767,7 @@ impl Renderer {
             master: Ramp::at(1.0),
             devs: (0..DEVICE_STATES).map(|_| DevState::new()).collect(),
             graph: Box::new(Graph::new()),
+            follow: Some(Box::new(Follow::new())),
             settle: true,
             blocks: 0,
             bufs: Bufs {
@@ -753,8 +825,63 @@ impl Renderer {
 
     /// Moves to `pos` with the devices running on, so reverb and delay
     /// tails carry over the jump: for a loop going round.
+    ///
+    /// Automated values go to where they are at `pos` over
+    /// [`RAMP_SECONDS`].
     pub fn jump(&mut self, pos: u64) {
         self.pos = pos;
+        let ramp = self.ramp();
+        self.with_follow(|f| f.glide_all(pos, ramp));
+    }
+
+    /// Holds automated values where they are, whatever the timeline does,
+    /// until the next [`Renderer::seek`]: for a stop, while tails ring.
+    pub fn freeze(&mut self) {
+        let pos = self.pos;
+        self.with_follow(|f| f.freeze(pos));
+    }
+
+    /// Holds an automated control at `travel` (0 to 1) in place of its
+    /// curve, until [`Renderer::release_override`]. For live playback only:
+    /// an export never has any. Does nothing to a control with no
+    /// automation. False when [`MAX_OVERRIDES`] are held already. Real-time
+    /// safe.
+    ///
+    /// [`MAX_OVERRIDES`]: crate::player::MAX_OVERRIDES
+    pub fn hold_override(&mut self, target: Target, travel: f64) -> bool {
+        let (pos, ramp) = (self.pos, self.ramp());
+        let f = self.follow.as_mut();
+        f.is_some_and(|f| f.hold(target, travel.clamp(0.0, 1.0), pos, ramp))
+    }
+
+    /// Gives a control (or every one) back to its curve. Real-time safe.
+    pub fn release_override(&mut self, target: Option<Target>) {
+        let (pos, ramp) = (self.pos, self.ramp());
+        self.with_follow(|f| f.release(target, pos, ramp));
+    }
+
+    fn with_follow(&mut self, f: impl FnOnce(&mut Follow)) {
+        if let Some(follow) = &mut self.follow {
+            f(follow);
+        }
+    }
+
+    /// Frames in [`RAMP_SECONDS`].
+    fn ramp(&self) -> u32 {
+        (RAMP_SECONDS * self.project.sample_rate as f64).round() as u32
+    }
+
+    /// Frames to play on for after stopping: [`Project::tail_frames`], and
+    /// more if an override makes a device ring longer.
+    pub fn tail_frames(&self) -> u64 {
+        let p = self.project();
+        let tail = p.tail_frames();
+        let (Some(a), Some(f)) = (p.automation(), &self.follow) else {
+            return tail;
+        };
+        let more = held_tail(a, f, p.bpm);
+        (tail + (more * p.sample_rate as f64) as u64)
+            .min((MAX_TAIL_SECONDS * p.sample_rate as f64) as u64)
     }
 
     /// While on, no clips play and the devices ring on with what they
@@ -767,6 +894,7 @@ impl Renderer {
     /// starting to play.
     pub fn seek(&mut self, pos: u64) {
         self.pos = pos;
+        self.with_follow(Follow::restart);
         let snapshots = [Some(&self.project), self.from.as_ref(), self.next.as_ref()];
         for p in snapshots.into_iter().flatten() {
             for (_, d) in p.devices() {
@@ -832,6 +960,10 @@ impl Renderer {
         self.edit_whole = (EDIT_FADE_SECONDS * rate).round().max(1.0) as u32;
         self.edit_left = self.edit_whole;
         self.arrange();
+        let (pos, ramp) = (self.pos, self.ramp());
+        if let (Some(f), Some(old)) = (&mut self.follow, &self.from) {
+            f.edited(old, &self.project, pos, ramp);
+        }
     }
 
     /// Ends any crossfade at once, on the newest snapshot.
@@ -902,12 +1034,16 @@ impl Renderer {
             let chains = Chains {
                 now: now.map_or(&[][..], |t| &t.chain[..]),
                 old: was.map(|t| &t.chain[..]),
+                vals: None,
+                old_vals: None,
             };
             sweep(st, &mut self.devs, chains);
         }
         let chains = Chains {
             now: &project.master_chain,
             old: from.map(|p| &p.master_chain[..]),
+            vals: None,
+            old_vals: None,
         };
         sweep(&mut self.master_chan, &mut self.devs, chains);
         self.graph.ids[..n].copy_from_slice(ids);
@@ -924,10 +1060,25 @@ impl Renderer {
             self.end_edit();
         }
         self.blocks += 1;
-        for chunk in out.chunks_mut(CHUNK_LEN) {
+        let mut rest = out;
+        while !rest.is_empty() {
+            // With automation, chunks end on a grid fixed to the timeline.
+            let whole = if self.gridded() {
+                (grid_after(self.pos) - self.pos) as usize * OUT_CHANNELS
+            } else {
+                CHUNK_LEN
+            };
+            let n = whole.min(rest.len());
+            let (chunk, after) = std::mem::take(&mut rest).split_at_mut(n);
             self.chunk(chunk, settle);
             settle = false;
+            rest = after;
         }
+    }
+
+    fn gridded(&self) -> bool {
+        let from = self.from.as_ref().and_then(|p| p.automation());
+        self.project.automation().is_some() || from.is_some()
     }
 
     /// Renders up to [`CHUNK`] frames into `out`, which is silent.
@@ -944,6 +1095,12 @@ impl Renderer {
         // borrowed while mixing.
         let project = self.project.clone();
         let old = self.from.clone();
+        let Some(follow) = self.follow.take() else {
+            return;
+        };
+        let vals = Values::of(&project, &follow, from);
+        let old_vals = old.as_ref().and_then(|p| Values::of(p, &follow, from));
+        let (vals, old_vals) = (vals.as_ref(), old_vals.as_ref());
         self.bufs.fed = 0;
         self.bufs.done = 0;
         self.bufs.posted = 0;
@@ -975,6 +1132,8 @@ impl Renderer {
             let chains = Chains {
                 now: &track.chain,
                 old: was.filter(|_| shown).map(|w| &w.chain[..]),
+                vals: if shown { vals } else { old_vals },
+                old_vals,
             };
             let heard = if shown {
                 self.graph.heard[k]
@@ -1006,9 +1165,11 @@ impl Renderer {
         let chains = Chains {
             now: &project.master_chain,
             old: old.as_ref().map(|p| &p.master_chain[..]),
+            vals,
+            old_vals,
         };
         if settle {
-            reset_chain(&mut self.master_chan, &mut self.devs, chains.now);
+            reset_chain(&mut self.master_chan, &mut self.devs, chains);
         }
         let tapped = self.tap.is_some() && chains.now.iter().any(|d| d.id == self.tap_device);
         if tapped || chain_live(&self.master_chan, &self.devs, chains) {
@@ -1038,7 +1199,16 @@ impl Renderer {
             };
             run_chain(&mut ctx, master_chan, chains, true, out);
         }
-        if settle {
+        let volume = Target::Volume { channel: MASTER };
+        if let Some(v) = vals.filter(|v| v.automates(volume)) {
+            if settle {
+                let start = v.volume(MASTER, project.master_gain, v.start());
+                self.master.jump(start);
+            }
+            let goal = v.goal(Part::Channel(MASTER));
+            let gain = v.volume(MASTER, project.master_gain, goal);
+            self.master.set(gain, goal.ramp);
+        } else if settle {
             self.master.jump(project.master_gain);
         } else {
             self.master.set(project.master_gain, ramp);
@@ -1056,6 +1226,7 @@ impl Renderer {
             }
         }
         self.pos = to;
+        self.follow = Some(follow);
         drop(project);
         drop(old);
         if self.from.is_some() {
@@ -1111,21 +1282,48 @@ impl Renderer {
         } = self;
         bufs.done |= 1 << k;
         let st = &mut chans[k];
-        let target = if heard {
-            track.side_gains()
-        } else {
-            (0.0, 0.0)
+        let vals = chains.vals;
+        let channel = track.id;
+        // Volume and pan follow a curve only if one of them has one.
+        let faders = vals.filter(|v| {
+            v.automates(Target::Volume { channel }) || v.automates(Target::Pan { channel })
+        });
+        let gains = |(gain, pan): (f32, f32)| {
+            if heard {
+                side_gains(gain, pan)
+            } else {
+                (0.0, 0.0)
+            }
         };
-        if settle || st.track != track.id {
+        let fresh = settle || st.track != track.id;
+        if fresh {
             if st.track != track.id {
                 free_all(st, devs);
             }
-            st.reset(track, target);
-            reset_chain(st, devs, chains.now);
-        } else {
+            let start = faders.map_or((track.gain, track.pan), |v| v.mix(track, v.start()));
+            st.reset(track, gains(start), heard, vals);
+            reset_chain(st, devs, chains);
+        }
+        if st.heard != heard {
+            // A mute takes its full ramp, however fast the curve moves.
+            st.heard = heard;
+            st.turned = (from + ramp as u64).next_multiple_of(CHUNK as u64);
+        }
+        if let Some(v) = faders {
+            // A loop may have gone back since.
+            let turning = st.turned.saturating_sub(from) <= ramp as u64 + CHUNK as u64;
+            let turned = if turning { st.turned } else { 0 };
+            let goal = v.goal_by(Part::Channel(channel), turned);
+            let target = gains(v.mix(track, goal));
+            st.gain[0].set(target.0, goal.ramp);
+            st.gain[1].set(target.1, goal.ramp);
+        } else if !fresh {
+            let target = gains((track.gain, track.pan));
             st.gain[0].set(target.0, ramp);
             st.gain[1].set(target.1, ramp);
-            st.follow_sends(track, ramp);
+        }
+        if !fresh || vals.is_some() {
+            st.follow_sends(track, ramp, vals);
         }
         let ramping = st.gain[0].moving() || st.gain[1].moving();
         if !heard && !ramping {
@@ -1136,7 +1334,7 @@ impl Renderer {
             // Back from silence, fading in from 0: no old state to fade
             // from.
             st.idle = false;
-            reset_chain(st, devs, chains.now);
+            reset_chain(st, devs, chains);
         }
         let fed = bufs.fed & (1 << k) != 0;
         let keyed = graph.keyed & (1 << k) != 0;

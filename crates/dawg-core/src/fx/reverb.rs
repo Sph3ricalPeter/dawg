@@ -121,6 +121,13 @@ pub struct ReverbFx {
     len_from: [f32; LINES],
     /// How far the fade to `len` and `pre_len` is, 0 to 1; 1 when still.
     moved: f32,
+    /// What each line's length loses per pass, for a 60 dB fall in the
+    /// decay time, and what the old lengths lose while a move fades.
+    fb: [Ramp; LINES],
+    fb_from: [f32; LINES],
+    /// The damping and the low cut, as low pass coefficients.
+    damp: Ramp,
+    cut: Ramp,
     /// Each line's low pass memory.
     lp: [f32; LINES],
     /// The wobble: a slow sine and cosine.
@@ -153,7 +160,7 @@ impl Fx for ReverbFx {
     const FIELDS: &'static [Field<ReverbParams>] = &[
         field!(ReverbParams, "Mix", "mix", mix, Percent, 0.0, 1.0),
         field!(ReverbParams, "Size", "size", size, Percent, 0.0, 1.0),
-        field!(ReverbParams, "Decay", "decayS", decay_s, Seconds, 0.1, 20.0),
+        field!(ReverbParams, "Decay", "decayS", decay_s, Seconds, 0.1, 20.0).log(),
         field!(
             ReverbParams,
             "Pre-delay",
@@ -171,7 +178,8 @@ impl Fx for ReverbFx {
             Hz,
             500.0,
             20_000.0
-        ),
+        )
+        .log(),
         field!(
             ReverbParams,
             "Low cut",
@@ -180,7 +188,8 @@ impl Fx for ReverbFx {
             Hz,
             20.0,
             2000.0
-        ),
+        )
+        .log(),
     ];
 
     fn active(p: &ReverbParams) -> bool {
@@ -208,6 +217,10 @@ impl Fx for ReverbFx {
             len: [1.0; LINES],
             len_from: [1.0; LINES],
             moved: 1.0,
+            fb: [Ramp::at(0.0); LINES],
+            fb_from: [0.0; LINES],
+            damp: Ramp::at(1.0),
+            cut: Ramp::at(0.0),
             lp: [0.0; LINES],
             osc: [0.0, 1.0],
             hp: [0.0; 2],
@@ -217,6 +230,8 @@ impl Fx for ReverbFx {
 
     fn reset(&mut self, p: &ReverbParams) {
         self.mix.jump(p.mix);
+        self.damp.jump(one_pole(p.damp_hz as f64, self.rate));
+        self.cut.jump(one_pole(p.low_cut_hz as f64, self.rate));
         self.fresh = true;
         self.clear();
     }
@@ -239,22 +254,25 @@ impl Fx for ReverbFx {
         let rate = self.rate;
         self.mix.set(p.mix, io.ramp);
         let (pre_to, len_to) = self.targets(p);
-        if self.fresh || io.ramp == 0 {
+        let jump = self.fresh || io.ramp == 0;
+        if jump {
             self.fresh = false;
             self.pre_len = pre_to;
             self.len = len_to;
             self.moved = 1.0;
         }
         let step = (1.0 / (MOVE_SECONDS * rate).max(1.0)) as f32;
-        let damp = one_pole(p.damp_hz as f64, rate);
-        let cut = one_pole(p.low_cut_hz as f64, rate);
+        self.damp.set(one_pole(p.damp_hz as f64, rate), io.ramp);
+        self.cut.set(one_pole(p.low_cut_hz as f64, rate), io.ramp);
         // Each pass through a line loses this much, for a 60 dB fall in
         // the decay time.
         let loss = |len: [f32; LINES]| {
             len.map(|l| 10f64.powf(-3.0 * l as f64 / (p.decay_s as f64 * rate)) as f32)
         };
-        let mut fb = loss(self.len);
-        let mut fb_from = loss(self.len_from);
+        let ramp = if jump { 0 } else { io.ramp };
+        for (fb, to) in self.fb.iter_mut().zip(loss(self.len)) {
+            fb.set(to, ramp);
+        }
         let w = (2.0 * std::f64::consts::PI * 0.9 / rate) as f32;
         let depth = (WOBBLE_MS * 0.001 * rate) as f32;
         let norm = 1.0 / (LINES as f32).sqrt();
@@ -268,8 +286,8 @@ impl Fx for ReverbFx {
                 self.pre_len = pre_to;
                 self.len = len_to;
                 self.moved = 0.0;
-                fb_from = fb;
-                fb = loss(self.len);
+                self.fb_from = self.fb.map(|fb| fb.cur);
+                self.fb = loss(self.len).map(Ramp::at);
             }
             let moving = self.moved < 1.0;
             let t = self.moved;
@@ -294,6 +312,7 @@ impl Fx for ReverbFx {
                 }
                 x[c] = v;
             }
+            let (damp, cut) = (self.damp.next(), self.cut.next());
             // The wobble: a slow circle.
             self.osc[0] += w * self.osc[1];
             self.osc[1] -= w * self.osc[0];
@@ -335,10 +354,11 @@ impl Fx for ReverbFx {
                 h *= 2;
             }
             for k in 0..LINES {
+                let fb = self.fb[k].next();
                 let g = if moving {
-                    fb_from[k] + (fb[k] - fb_from[k]) * t
+                    self.fb_from[k] + (fb - self.fb_from[k]) * t
                 } else {
-                    fb[k]
+                    fb
                 };
                 self.lines[k].write(x[k % 2] + m[k] * norm * g);
             }

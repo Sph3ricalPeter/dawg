@@ -46,60 +46,71 @@ fn read_wav(path: &Path) -> (hound::WavSpec, Vec<f32>) {
     (spec, samples)
 }
 
+/// What `out` gets wrong about `tests/golden/<name>.wav`, if anything; or
+/// writes it there when blessing.
+fn mismatch(name: &str, rate: u32, out: &[f32]) -> Option<String> {
+    let path = golden_path(name);
+    if std::env::var_os("DAWG_BLESS").is_some() {
+        write_wav(&path, rate, out);
+        return None;
+    }
+    let (spec, want) = read_wav(&path);
+    if spec.sample_rate != rate || spec.channels as usize != OUT_CHANNELS {
+        return Some(format!("{name}: golden format {spec:?} is stale"));
+    }
+    if want.len() != out.len() {
+        return Some(format!(
+            "{name}: rendered {} samples, golden has {}",
+            out.len(),
+            want.len()
+        ));
+    }
+    let (i, diff) = out
+        .iter()
+        .zip(&want)
+        .map(|(a, b)| (a - b).abs())
+        .enumerate()
+        .max_by(|a, b| a.1.total_cmp(&b.1))?;
+    (diff > TOLERANCE).then(|| {
+        format!(
+            "{name}: frame {} channel {} differs by {diff:e} (got {}, want {})",
+            i / OUT_CHANNELS,
+            i % OUT_CHANNELS,
+            out[i],
+            want[i]
+        )
+    })
+}
+
 #[test]
 fn golden_renders() {
-    let bless = std::env::var_os("DAWG_BLESS").is_some();
-    let mut failures = Vec::new();
-
-    for scene in common::scenes() {
-        let rate = scene.project.sample_rate;
-        let out = render(scene.project, 0, scene.frames);
-        let path = golden_path(scene.name);
-
-        if bless {
-            write_wav(&path, rate, &out);
-            continue;
-        }
-
-        let (spec, want) = read_wav(&path);
-        if spec.sample_rate != rate || spec.channels as usize != OUT_CHANNELS {
-            failures.push(format!("{}: golden format {spec:?} is stale", scene.name));
-            continue;
-        }
-        if want.len() != out.len() {
-            failures.push(format!(
-                "{}: rendered {} samples, golden has {}",
-                scene.name,
-                out.len(),
-                want.len()
-            ));
-            continue;
-        }
-        let worst = out
-            .iter()
-            .zip(&want)
-            .map(|(a, b)| (a - b).abs())
-            .enumerate()
-            .max_by(|a, b| a.1.total_cmp(&b.1));
-        if let Some((i, diff)) = worst {
-            if diff > TOLERANCE {
-                failures.push(format!(
-                    "{}: frame {} channel {} differs by {diff:e} (got {}, want {})",
-                    scene.name,
-                    i / OUT_CHANNELS,
-                    i % OUT_CHANNELS,
-                    out[i],
-                    want[i]
-                ));
-            }
-        }
-    }
-
+    let failures: Vec<String> = common::scenes()
+        .into_iter()
+        .filter_map(|s| {
+            let rate = s.project.sample_rate;
+            mismatch(s.name, rate, &render(s.project, 0, s.frames))
+        })
+        .collect();
     assert!(
         failures.is_empty(),
         "golden mismatches:\n{}",
         failures.join("\n")
     );
+}
+
+/// A loop round, twice, across the end of the automation clips.
+#[test]
+fn golden_loop() {
+    let mut r = dawg_core::Renderer::new(std::sync::Arc::new(common::looping()), 0);
+    let mut out = Vec::new();
+    for frames in [6000, 5000, 5000] {
+        let mut buf = vec![0.0; frames * OUT_CHANNELS];
+        r.process(&mut buf);
+        out.extend(buf);
+        r.jump(1000);
+    }
+    let wrong = mismatch("automation_loop", common::RATE, &out);
+    assert_eq!(wrong, None);
 }
 
 /// Playback in small buffers must match one offline render exactly, so what
@@ -116,7 +127,14 @@ fn chunked_playback_matches_offline_render() {
             chunked.extend_from_slice(&buf);
         }
         chunked.truncate(whole.len());
-        assert_eq!(chunked, whole, "{}", scene.name);
+        // The first difference, not both whole buffers.
+        let wrong = (0..whole.len()).find(|&i| chunked[i] != whole[i]);
+        assert_eq!(
+            wrong.map(|i| (i / OUT_CHANNELS, chunked[i], whole[i])),
+            None,
+            "{}",
+            scene.name
+        );
     }
 }
 

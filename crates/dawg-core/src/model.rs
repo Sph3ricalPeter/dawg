@@ -2,6 +2,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
+use crate::automation::{AutoLane, WorkedOut};
 use crate::device::Device;
 
 /// The longest tail playback and export wait for after the last clip.
@@ -411,6 +412,13 @@ impl Send {
     }
 }
 
+/// Left and right gain of a volume (linear) and pan.
+#[inline]
+pub(crate) fn side_gains(gain: f32, pan: f32) -> (f32, f32) {
+    let p = pan.clamp(-1.0, 1.0);
+    (gain * (1.0 - p).min(1.0), gain * (1.0 + p).min(1.0))
+}
+
 #[derive(Debug, Clone)]
 pub struct Track {
     /// Stable id, unique in the project.
@@ -463,11 +471,7 @@ impl Track {
     /// Left and right gain from the track's volume and pan.
     #[inline]
     pub fn side_gains(&self) -> (f32, f32) {
-        let p = self.pan.clamp(-1.0, 1.0);
-        (
-            self.gain * (1.0 - p).min(1.0),
-            self.gain * (1.0 + p).min(1.0),
-        )
+        side_gains(self.gain, self.pan)
     }
 
     fn same_edit(&self, b: &Track) -> bool {
@@ -493,7 +497,7 @@ pub struct Project {
     pub tracks: Vec<Track>,
     /// Audio the project's clips can use, by [`Source::id`].
     pub sources: Vec<Arc<Source>>,
-    /// The next id to hand out to a track, clip or source.
+    /// The next id to hand out to a track, clip, lane, device or source.
     pub next_id: u64,
     /// Master volume, linear, on the sum of every track.
     pub master_gain: f32,
@@ -501,6 +505,11 @@ pub struct Project {
     pub master_chain: Vec<Device>,
     /// Tempo for the bars-and-beats grid. Playback doesn't depend on it.
     pub bpm: f64,
+    /// Rows of automation in the timeline: not tracks, and not channels.
+    /// Within one place (under a track, or at the bottom) in order from the
+    /// top.
+    pub automation_lanes: Vec<AutoLane>,
+    pub(crate) worked_out: WorkedOut,
 }
 
 impl Project {
@@ -513,6 +522,8 @@ impl Project {
             master_gain: 1.0,
             master_chain: Vec::new(),
             bpm: DEFAULT_BPM,
+            automation_lanes: Vec::new(),
+            worked_out: WorkedOut::default(),
         }
     }
 
@@ -643,8 +654,12 @@ impl Project {
 
     /// Frames the mix rings on after the last clip: the longest channel's
     /// reverb and delay tails, and the master's. At most
-    /// [`MAX_TAIL_SECONDS`].
+    /// [`MAX_TAIL_SECONDS`]. With automation, the longest tail its curves
+    /// can reach.
     pub fn tail_frames(&self) -> u64 {
+        if let Some(a) = self.automation() {
+            return a.tail();
+        }
         let tail = |chain: &[Device]| chain.iter().map(|d| d.tail(self.bpm)).sum::<f64>();
         let channels = self
             .tracks
@@ -683,6 +698,7 @@ impl Project {
             && self.master_gain == other.master_gain
             && self.master_chain == other.master_chain
             && self.bpm == other.bpm
+            && self.automation_lanes == other.automation_lanes
             && self.tracks.len() == other.tracks.len()
             && self
                 .tracks
@@ -691,8 +707,9 @@ impl Project {
                 .all(|(a, b)| a.same_edit(b))
     }
 
-    /// Timeline frames from the first clip heard to the end of the last: what
-    /// a mixdown covers. `None` when nothing is heard.
+    /// Timeline frames from the first clip heard to the end of the last, or
+    /// of the last automation clip past it: what a mixdown covers. `None`
+    /// when nothing is heard.
     pub fn audible_span(&self) -> Option<(u64, u64)> {
         let heard = self.clips().filter(|(t, _)| self.audible(t));
         let (mut lo, mut hi) = (u64::MAX, 0);
@@ -700,7 +717,11 @@ impl Project {
             lo = lo.min(c.start);
             hi = hi.max(c.end());
         }
-        (hi > lo).then_some((lo, hi))
+        if hi <= lo {
+            return None;
+        }
+        let auto = self.automation_clips().filter(|(l, _)| l.on);
+        Some((lo, auto.fold(hi, |hi, (_, c)| hi.max(c.end()))))
     }
 
     /// Timeline frame of the first clip, or 0 when there are none.
@@ -708,8 +729,13 @@ impl Project {
         self.clips().map(|(_, c)| c.start).min().unwrap_or(0)
     }
 
-    /// Timeline frame just past the last clip.
+    /// Timeline frame just past the last clip, automation included.
     pub fn end(&self) -> u64 {
-        self.clips().map(|(_, c)| c.end()).max().unwrap_or(0)
+        let auto = self.automation_clips().map(|(_, c)| c.end());
+        self.clips()
+            .map(|(_, c)| c.end())
+            .chain(auto)
+            .max()
+            .unwrap_or(0)
     }
 }

@@ -75,6 +75,9 @@ pub struct DelayFx {
     mix: Ramp,
     /// Ping pong's share, 0 to 1.
     cross: Ramp,
+    /// The cuts, as low pass coefficients.
+    hi: Ramp,
+    lo: Ramp,
     /// Low pass and high pass memory per side.
     lp: [f32; 2],
     hp: [f32; 2],
@@ -101,9 +104,11 @@ impl Fx for DelayFx {
         the project's tempo (0.5 an eighth, 0.75 a dotted eighth), else timeMs";
     const ICON: &'static str = "edit";
     const FIELDS: &'static [Field<DelayParams>] = &[
-        flag!(DelayParams, "Sync", "sync", sync),
-        field!(DelayParams, "Beats", "beats", beats, Number, 0.03125, 4.0),
-        field!(DelayParams, "Time", "timeMs", time_ms, Ms, 1.0, 3000.0),
+        flag!(DelayParams, "Sync", "sync", sync).fixed(),
+        field!(DelayParams, "Beats", "beats", beats, Number, 0.03125, 4.0).fixed(),
+        field!(DelayParams, "Time", "timeMs", time_ms, Ms, 1.0, 3000.0)
+            .log()
+            .fixed(),
         field!(
             DelayParams,
             "Feedback",
@@ -123,7 +128,8 @@ impl Fx for DelayFx {
             Hz,
             500.0,
             20_000.0
-        ),
+        )
+        .log(),
         field!(
             DelayParams,
             "Low cut",
@@ -132,7 +138,8 @@ impl Fx for DelayFx {
             Hz,
             20.0,
             2000.0
-        ),
+        )
+        .log(),
     ];
 
     fn active(p: &DelayParams) -> bool {
@@ -160,6 +167,8 @@ impl Fx for DelayFx {
             feedback: Ramp::at(0.0),
             mix: Ramp::at(0.0),
             cross: Ramp::at(0.0),
+            hi: Ramp::at(1.0),
+            lo: Ramp::at(0.0),
             lp: [0.0; 2],
             hp: [0.0; 2],
             fresh: true,
@@ -170,6 +179,8 @@ impl Fx for DelayFx {
         self.feedback.jump(p.feedback);
         self.mix.jump(p.mix);
         self.cross.jump(if p.ping_pong { 1.0 } else { 0.0 });
+        self.hi.jump(one_pole(p.high_cut_hz as f64, self.rate));
+        self.lo.jump(one_pole(p.low_cut_hz as f64, self.rate));
         self.fresh = true;
         self.clear();
     }
@@ -196,8 +207,8 @@ impl Fx for DelayFx {
         }
         // The time glides (about 120 ms) like a tape head moving.
         let glide = (1.0 - (-1.0 / (0.12 * rate)).exp()) as f32;
-        let hi = one_pole(p.high_cut_hz as f64, rate);
-        let lo = one_pole(p.low_cut_hz as f64, rate);
+        self.hi.set(one_pole(p.high_cut_hz as f64, rate), ramp);
+        self.lo.set(one_pole(p.low_cut_hz as f64, rate), ramp);
         for f in io.buf.as_chunks_mut::<CH>().0 {
             if self.len != to {
                 self.len += (to - self.len) * glide;
@@ -208,6 +219,7 @@ impl Fx for DelayFx {
             let dry = [f[0], f[1]];
             let mut wet = [self.read(0, self.len), self.read(1, self.len)];
             // Each repeat goes round through the cuts.
+            let (hi, lo) = (self.hi.next(), self.lo.next());
             let mut back = [0.0f32; 2];
             for c in 0..2 {
                 let lp = self.lp[c] + (wet[c] - self.lp[c]) * hi;
