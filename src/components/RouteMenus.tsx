@@ -1,6 +1,7 @@
+import { useRef } from "react";
 import { type DeviceKind, type DeviceState } from "@/lib/api";
 import { DEVICE_KINDS, deviceDef } from "@/devices";
-import { commitDrag, removeSend, setSend } from "@/lib/chain-edit";
+import { commitDrag, removeSend, setDeviceOn, setSend } from "@/lib/chain-edit";
 import { fmtDb, MIN_GAIN_DB } from "@/lib/format";
 import { knobControl } from "@/lib/knob";
 import {
@@ -16,29 +17,56 @@ import {
 } from "@/lib/mixer";
 import type { MenuAt } from "@/lib/popup";
 import { useSession, useTracks } from "@/stores/session-store";
+import { valueShown } from "@/lib/live-controls";
+import { useAutomation } from "@/lib/use-automation";
 import { Knob } from "@/ui/Knob";
+import { setText, turnKnob } from "@/ui/knob-shape";
 import { KNOB } from "@/ui/tokens";
 import { MenuItem, MenuNote, MenuSep, PopMenu } from "@/ui/Menu";
 import { VOL_MIN } from "@/ui/Volume";
 
 const store = useSession.getState;
 
-/** A send level knob: −∞ at the bottom, 0 dB at 75%, +6 dB at the top. */
-export function SendKnob({ from, to, db, size = KNOB.sm }: { from: number; to: number; db: number; size?: number }) {
+/** A send level knob: −∞ at the bottom, 0 dB at 75%, +6 dB at the top;
+ * `text` puts its level beside it. */
+export function SendKnob({ from, to, db, size = KNOB.sm, text = false }: { from: number; to: number; db: number; size?: number; text?: boolean }) {
+  const level = useRef<HTMLSpanElement>(null);
+  const auto = useAutomation({ type: "send", from, to }, db, "Send level", (v, el) => {
+    turnKnob(el.querySelector("svg"), sendFrac(v));
+    setText(level.current, fmtDb(v));
+  });
   const ctl = knobControl(
-    db <= MIN_GAIN_DB ? VOL_MIN : db,
+    () => Math.max(VOL_MIN, auto.read()),
     { rate: 0.25, min: VOL_MIN, max: SEND_MAX_DB, step: 1, res: 0.1, detent: 0.3 },
-    (v, done) => (done ? commitDrag() : setSend(from, to, v <= VOL_MIN ? MIN_GAIN_DB : v, true)),
+    (v, done) => {
+      const gain = v <= VOL_MIN ? MIN_GAIN_DB : v;
+      if (auto.hold(gain)) return;
+      if (done) commitDrag();
+      else setSend(from, to, gain, true);
+    },
   );
   return (
-    <span
-      className="sendk"
-      {...ctl}
-      onDoubleClick={() => setSend(from, to, 0, false)}
-      data-hint={`Send level ${fmtDb(db)} · drag up or down (Shift fine) · double-click for 0 dB`}
-    >
-      <Knob f={sendFrac(db)} size={size} color="var(--k-vol)" />
-    </span>
+    <>
+      <span
+        className="sendk"
+        onPointerDown={ctl.onPointerDown}
+        ref={(el) => {
+          ctl.ref(el);
+          auto.attach(el);
+        }}
+        onContextMenu={auto.onContextMenu}
+        onDoubleClick={() => auto.hold(0) || setSend(from, to, 0, false)}
+        data-hint={auto.hint(`Send level ${fmtDb(db)} · drag up or down (Shift fine) · double-click for 0 dB`)}
+      >
+        <Knob f={sendFrac(db)} size={size} color="var(--k-vol)" />
+        {auto.mark}
+      </span>
+      {text && (
+        <span className="sv mono" ref={level}>
+          {fmtDb(db)}
+        </span>
+      )}
+    </>
   );
 }
 
@@ -77,10 +105,7 @@ export function SendMenu({ from, at, onClose }: { from: number; at: MenuAt; onCl
                 run={() => (snd ? removeSend(from, id) : setSend(from, id, 0, false))}
               />
               {snd && (
-                <>
-                  <SendKnob from={from} to={id} db={snd.gainDb} />
-                  <span className="sv mono">{fmtDb(snd.gainDb)}</span>
-                </>
+                <SendKnob from={from} to={id} db={snd.gainDb} text />
               )}
             </div>
           );
@@ -150,12 +175,13 @@ export function DeviceMenu({ device, channel, at, onClose }: { device: DeviceSta
   if (!session) return null;
   const chain = chainOf(session, channel);
   const i = chain.findIndex((d) => d.id === device.id);
+  const on = !!valueShown({ type: "device_on", device: device.id });
   return (
     <PopMenu at={at} onClose={onClose} title={deviceDef(device.kind).name}>
       <MenuItem
         close={onClose}
-        label={device.on ? "Bypass" : "Enable"}
-        run={() => void store().apply({ type: "set_device", device: device.id, on: !device.on })}
+        label={on ? "Bypass" : "Enable"}
+        run={() => setDeviceOn(device.id, !on)}
       />
       <MenuItem
         close={onClose}

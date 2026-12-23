@@ -3,7 +3,7 @@ import { isTauri } from "@tauri-apps/api/core";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { api } from "@/lib/api";
 import { openPath } from "@/lib/actions";
-import { dropTarget, setDropHover } from "@/lib/drop";
+import { dropTarget, refuseDrop, setDropHover } from "@/lib/drop";
 import { fmtSeconds } from "@/lib/format";
 import { onFrame, snapPx } from "@/lib/frame-loop";
 import { baseName, dirName, disambiguate, joinPath, previewClock, useBrowser } from "@/stores/browser-store";
@@ -154,6 +154,7 @@ function dragLabel(x: number, y: number): string | null {
   const t = dropTarget(x, y);
   // Over a lane the ghost clip shows where it lands, so the chip hides.
   if (t.over) return null;
+  if (t.refused) return "Audio goes on a track";
   const el = document.elementFromPoint(x, y);
   if (el?.closest(".arrangement")) return "Add on a new track";
   return "";
@@ -198,7 +199,8 @@ function FileRow({
       setDropHover(null);
       const t = dropTarget(ev.clientX, ev.clientY, ev.altKey);
       const el = document.elementFromPoint(ev.clientX, ev.clientY);
-      if (t.over) place(path, t.track, t.start);
+      if (t.refused) refuseDrop();
+      else if (t.over) place(path, t.track, t.start);
       else if (el?.closest(".arrangement")) place(path, null, 0);
     };
     window.addEventListener("pointermove", move);

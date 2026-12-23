@@ -2,6 +2,8 @@ import { useSession } from "@/stores/session-store";
 import { LevelMeter } from "@/ui/Meter";
 import { MASTER_LAW } from "@/ui/meter-law";
 import { Volume } from "@/ui/Volume";
+import { MASTER } from "@/lib/api";
+import { useVolumeAutomation } from "@/lib/use-automation";
 
 /** The master meter, live while playing. */
 function MasterMeter() {
@@ -26,10 +28,12 @@ export function Master() {
   const session = useSession((s) => s.session);
   const draft = useSession((s) => (s.draft?.kind === "master" ? s.draft.db : null));
   const peak = useSession((s) => s.masterPeak);
+  const db = draft ?? session?.masterDb ?? 0;
+  const auto = useVolumeAutomation(MASTER, db);
   if (!session) return null;
   const store = useSession.getState;
-  const db = draft ?? session.masterDb;
   const set = (gain_db: number, done: boolean) => {
+    if (auto.hold(gain_db)) return;
     if (done) return void store().commit();
     store().drag({ type: "set_master_gain", gain_db }, { kind: "master", db: gain_db });
   };
@@ -40,7 +44,8 @@ export function Master() {
         db={db}
         hint="Master volume"
         onDrag={set}
-        onSet={(gain_db) => void store().apply({ type: "set_master_gain", gain_db })}
+        onSet={(gain_db) => auto.hold(gain_db) || void store().apply({ type: "set_master_gain", gain_db })}
+        live={auto}
         after={<MasterMeter />}
       />
       <button

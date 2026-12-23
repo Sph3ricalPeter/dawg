@@ -1,12 +1,15 @@
 /** The Filter's curve, with one handle for its cutoff and resonance. */
 
 import { useLayoutEffect, useRef, useState } from "react";
-import type { DeviceState, FilterParams } from "@/lib/api";
+import type { DeviceState, FilterParams, Target } from "@/lib/api";
 import { commitDrag, setDeviceParams } from "@/lib/chain-edit";
 import { startDrag } from "@/lib/drag";
 import { filterResponse, MAX_CUTOFF_HZ, MAX_RESONANCE, MIN_CUTOFF_HZ, MIN_RESONANCE } from "@/lib/filter";
 import { clamp } from "@/lib/format";
+import { holdIfAutomated } from "@/lib/live-controls";
 import { paramsOf } from "@/lib/mixer";
+import { useFollow } from "@/lib/use-automation";
+import { openControlMenu } from "@/stores/control-menu";
 import { useSession } from "@/stores/session-store";
 import { alpha, token } from "@/ui/tokens";
 import { drawGrid, fillCurve, type Geometry, geometry, sizeCanvas, strokeCurve, traceCurve } from "./graph";
@@ -16,6 +19,10 @@ import { drawGrid, fillCurve, type Geometry, geometry, sizeCanvas, strokeCurve, 
 const TOP_HZ = 24_000;
 /** The graph's scale, ±dB: the highest resonance peaks at 22. */
 const RANGE = 24;
+
+/** The types and slopes in the engine's order, as automation counts them. */
+const TYPES: FilterParams["type"][] = ["low_pass", "high_pass", "band_pass", "notch"];
+const SLOPES: FilterParams["slope"][] = [12, 24];
 
 /** A resonance as the height of its peak in dB: how high the handle sits. */
 const peakDb = (q: number) => 20 * Math.log10(q);
@@ -79,28 +86,69 @@ export function FilterGraph({
     setSurface(x && { x, ax, handle: handle.current });
   }, [size]);
 
-  useLayoutEffect(() => {
-    if (surface) drawFilter(surface, device, rate, device.on ? color : token("--text-faint"));
-  }, [surface, device, rate, color]);
+  // Drawn when something changes, and on every frame that automation moves
+  // any of it: the handle, the curve and whether it's on.
+  const draw = (p: FilterParams, on: boolean) => {
+    if (!surface) return;
+    drawFilter(surface, p, rate, on ? color : token("--text-faint"));
+    surface.handle.classList.toggle("off", !on);
+  };
+  useLayoutEffect(() => draw(device, device.on), [surface, device, rate, color]); // eslint-disable-line react-hooks/exhaustive-deps
+  const param = (name: string): Target => ({ type: "device_param", device: device.id, param: name });
+  const own = [device.cutoffHz, device.q, TYPES.indexOf(device.type), SLOPES.indexOf(device.slope), device.on ? 1 : 0];
+  const shown = ([cutoffHz, q, type, slope]: number[]): FilterParams => ({ cutoffHz, q, type: TYPES[type], slope: SLOPES[slope] });
+  const live = useFollow(
+    [param("cutoffHz"), param("q"), param("type"), param("slope"), { type: "device_on" as const, device: device.id }].map((target, i) => ({ target, own: own[i] })),
+    (v) => draw(shown(v), !!v[4]),
+    () => graph.current,
+  );
+
+  /** Sets the cutoff and resonance: one that is automated is held by hand,
+   * the other is the device's own. */
+  const set = (to: Partial<Pick<FilterParams, "cutoffHz" | "q">>, dragging: boolean) => {
+    const mine = { ...paramsOf(device) };
+    let changed = false;
+    for (const key of ["cutoffHz", "q"] as const) {
+      const v = to[key];
+      if (v === undefined || holdIfAutomated(param(key), v)) continue;
+      changed ||= mine[key] !== v;
+      mine[key] = v;
+    }
+    if (changed || (dragging && useSession.getState().draft)) setDeviceParams(device, mine, dragging);
+  };
 
   const onDown = (e: React.PointerEvent) => {
     if (!surface) return;
     const { ax } = surface;
     const p = paramsOf(device);
-    const x0 = ax.x(p.cutoffHz);
-    const y0 = ax.y(peakDb(p.q));
+    // From where the handle is, which its automation may have moved.
+    const at = live.read();
+    const from = at.length ? shown(at) : p;
+    const x0 = ax.x(from.cutoffHz);
+    const y0 = ax.y(peakDb(from.q));
+    // A straight drag leaves the other one exactly as it was: not rounded,
+    // and not held if it's automated.
+    let across = false;
+    let along = false;
     startDrag(e, {
       slop: 1,
       move: (dx, dy, ev) => {
+        across ||= dx !== 0;
+        along ||= dy !== 0;
         // Shift moves a tenth as far.
         const k = ev.shiftKey ? 0.1 : 1;
         const hz = clamp(ax.hz(x0 + dx * k), MIN_CUTOFF_HZ, MAX_CUTOFF_HZ);
-        // A sideways drag leaves the resonance exactly as it was.
-        const q = dy ? clamp(qOfPeak(ax.dbAt(y0 + dy * k)), MIN_RESONANCE, MAX_RESONANCE) : p.q;
-        setDeviceParams(device, { ...p, cutoffHz: Math.round(hz * 10) / 10, q: Math.round(q * 1000) / 1000 }, true);
+        const q = clamp(qOfPeak(ax.dbAt(y0 + dy * k)), MIN_RESONANCE, MAX_RESONANCE);
+        set(
+          {
+            ...(across && { cutoffHz: Math.round(hz * 10) / 10 }),
+            ...(along && { q: dy ? Math.round(q * 1000) / 1000 : from.q }),
+          },
+          true,
+        );
       },
       end: (moved) => {
-        if (moved) commitDrag();
+        if (moved && useSession.getState().draft) commitDrag();
       },
     });
   };
@@ -113,8 +161,13 @@ export function FilterGraph({
         ref={handle}
         className={`eqn${device.on ? "" : " off"}`}
         onPointerDown={onDown}
-        onDoubleClick={() => setDeviceParams(device, { ...paramsOf(device), ...reset }, false)}
-        data-hint="Drag sideways for the cutoff, up or down for the resonance (Shift fine) · double-click resets both"
+        onDoubleClick={() => set(reset, false)}
+        onContextMenu={(e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          openControlMenu({ kind: "control", target: param("cutoffHz"), at: { x: e.clientX, y: e.clientY } });
+        }}
+        data-hint="Drag sideways for the cutoff, up or down for the resonance (Shift fine) · double-click resets both · right-click to automate the cutoff"
       />
     </div>
   );

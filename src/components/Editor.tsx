@@ -1,11 +1,11 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
-import type { TrackState } from "@/lib/api";
+import type { AutoLaneState, TrackState } from "@/lib/api";
 import { addFilesDialog } from "@/lib/actions";
 import { startDrag } from "@/lib/drag";
 import { settleDropped, startReorder } from "@/lib/reorder";
 import { clamp, fmtTime } from "@/lib/format";
 import { knobControl } from "@/lib/knob";
-import { gridOf, scrollSpan, snapStep, timelineLimit, useSession, useTracks } from "@/stores/session-store";
+import { gridOf, scrollSpan, snapStep, timelineLimit, useLanes, useSession, useTracks } from "@/stores/session-store";
 import { COLORS, rulerStep, trackColor, useWheel } from "@/lib/timeline";
 import { ease } from "@/lib/smooth-view";
 import { touched, tracksScroll } from "@/lib/view-memory";
@@ -15,7 +15,9 @@ import { MenuItem, MenuSep, PopMenu } from "@/ui/Menu";
 import { LevelMeter } from "@/ui/Meter";
 import { HEADER_LAW } from "@/ui/meter-law";
 import { onFrame } from "@/lib/frame-loop";
+import { usePanAutomation, useVolumeAutomation } from "@/lib/use-automation";
 import { Volume } from "@/ui/Volume";
+import { AutoLane } from "./AutoLane";
 import { Lane } from "./Lane";
 import { PanelHead } from "./Dock";
 import { LabelIcon } from "./BrowserLabels";
@@ -263,6 +265,7 @@ function TrackMenu({
       {item("Move up", "Alt+↑", () => moveTo(-1), !neighbour(-1))}
       {item("Move down", "Alt+↓", () => moveTo(1), !neighbour(1))}
       <MenuSep />
+      {item("Add automation lane", "", () => void store().apply({ type: "add_automation_lane", under: track.id }))}
       {item("Add track", "Ctrl+Shift+T", () => void store().addTrack())}
       {item("Delete track", "", () => {
         void store()
@@ -296,6 +299,8 @@ export function TrackHeader({
   const [menu, setMenu] = useState<MenuAt | null>(null);
   const selected = useSession((s) => s.channel === track.id);
   const category = categoryById(track.category);
+  const volAuto = useVolumeAutomation(track.id, track.gainDb);
+  const panAuto = usePanAutomation(track.id, track.pan);
   if (!session) return <div className="th" />;
   const store = useSession.getState;
   const mix = (m: { gain_db?: number; pan?: number }, done: boolean) => {
@@ -317,8 +322,9 @@ export function TrackHeader({
   };
   const setMix = (m: { gain_db?: number; pan?: number; muted?: boolean; solo?: boolean }) =>
     void store().apply({ type: "set_track_mix", track: track.id, ...m });
-  const pan = Math.round(track.pan * 100);
-  const panKnob = knobControl(pan, { rate: 1, min: -100, max: 100, step: 10, res: 1, detent: 4 }, (v, done) => mix({ pan: v / 100 }, done));
+  const panKnob = knobControl(() => Math.round(panAuto.read() * 100), { rate: 1, min: -100, max: 100, step: 10, res: 1, detent: 4 }, (v, done) => {
+    if (!panAuto.hold(v / 100)) mix({ pan: v / 100 }, done);
+  });
 
   return (
     <div
@@ -386,17 +392,24 @@ export function TrackHeader({
             className="trk"
             db={track.gainDb}
             hint="Track volume"
-            onDrag={(gain_db, done) => mix({ gain_db }, done)}
-            onSet={(gain_db) => setMix({ gain_db })}
+            onDrag={(gain_db, done) => volAuto.hold(gain_db) || mix({ gain_db }, done)}
+            onSet={(gain_db) => volAuto.hold(gain_db) || setMix({ gain_db })}
+            live={volAuto}
             before={<TrackMeter index={index} />}
           />
           <div
             className="pan"
-            data-hint={`Pan ${fmtPan(track.pan)} · drag up/down (Shift fine, Ctrl 10% steps) · double-click centres`}
-            {...panKnob}
-            onDoubleClick={() => setMix({ pan: 0 })}
+            data-hint={panAuto.hint(`Pan ${fmtPan(track.pan)} · drag up/down (Shift fine, Ctrl 10% steps) · double-click centres`)}
+            onPointerDown={panKnob.onPointerDown}
+            ref={(el) => {
+              panKnob.ref(el);
+              panAuto.attach(el);
+            }}
+            onContextMenu={panAuto.onContextMenu}
+            onDoubleClick={() => panAuto.hold(0) || setMix({ pan: 0 })}
           >
-            <Knob f={pan / 100} bipolar color="var(--k-pan)" />
+            <Knob f={track.pan} bipolar color="var(--k-pan)" />
+            {panAuto.mark}
           </div>
         </div>
       </div>
@@ -461,6 +474,54 @@ type VZoom = { base: Record<number, number>; s: number; to: number; lo: number; 
 
 const TRACK_MIN_H = 44;
 const TRACK_MAX_H = 400;
+const AUTO_MIN_H = 32;
+
+/** The rows of the timeline, tracks and automation lanes, top to bottom. */
+const rowsIn = (el: HTMLElement) => [...el.querySelectorAll<HTMLElement>("[data-row]")];
+/** Each track with the automation lanes under it. */
+const groupsIn = (el: HTMLElement) => [...el.querySelectorAll<HTMLElement>(":scope > [data-group]")];
+
+/** Drags an automation lane by its header under another track, or to the
+ * bottom: a line shows where it goes, and it lands last there. */
+function dragLane(e: React.PointerEvent, el: HTMLElement, lane: AutoLaneState, under: number | null, last: boolean) {
+  const line = document.createElement("div");
+  line.className = "laneins";
+  const row = el.querySelector<HTMLElement>(`[data-row="${lane.id}"]`);
+  let y = 0;
+  let to = under;
+  let stop: (() => void) | null = null;
+  const place = (dt: number) => {
+    const box = el.getBoundingClientRect();
+    // Held near the top or bottom, the tracks scroll.
+    const edge = 36;
+    const v = y < box.top + edge ? y - box.top - edge : y > box.bottom - edge ? y - box.bottom + edge : 0;
+    if (v) el.scrollTop += clamp(v, -edge, edge) * 18 * dt;
+    const groups = groupsIn(el);
+    const over = groups.find((g) => y < g.getBoundingClientRect().bottom);
+    to = over ? Number(over.dataset.group) : null;
+    const at = (over ?? groups[groups.length - 1])?.getBoundingClientRect().bottom ?? box.top;
+    // With no lanes at the bottom yet, that's past the last track.
+    const bottom = to === null ? (el.querySelector(".tgroup.bottom")?.getBoundingClientRect().bottom ?? at + 4) : at;
+    line.style.transform = `translateY(${Math.round(bottom - box.top + el.scrollTop - 1)}px)`;
+  };
+  startDrag(e, {
+    move: (_dx, _dy, ev) => {
+      y = ev.clientY;
+      if (stop) return;
+      el.appendChild(line);
+      row?.classList.add("moving");
+      place(0);
+      stop = onFrame((_now, dt) => place(dt));
+    },
+    end: (moved) => {
+      stop?.();
+      line.remove();
+      row?.classList.remove("moving");
+      if (!moved || (to === under && last)) return;
+      void useSession.getState().apply({ type: "move_automation_lane", lane: lane.id, ...(to === null ? {} : { under: to }) });
+    },
+  });
+}
 
 /** The playlist: a ruler over the tracks, each a header and a lane. */
 /** The Timeline panel's header: its name, track count and rate. */
@@ -486,6 +547,10 @@ export function Editor() {
   // with a lane.
   const channels = useTracks();
   const tracks = channels.filter((t) => t.lane);
+  const lanes = useLanes();
+  // The lanes whose track isn't shown sit at the bottom.
+  const anchor = (l: AutoLaneState) => (tracks.some((t) => t.id === l.under) ? l.under : null);
+  const minOf = (id: number) => (lanes.some((l) => l.id === id) ? AUTO_MIN_H : TRACK_MIN_H);
   const ref = useRef<HTMLDivElement>(null);
   // In the store, so they're remembered with the file's view.
   const heights = useSession((s) => s.heights);
@@ -502,22 +567,22 @@ export function Editor() {
   }, [fileRev, shown]);
   // Alt+wheel scales every track's height, eased over a few frames; the
   // point under the mouse stays put.
-  const anchor = useRef<{ row: number; frac: number; y: number } | null>(null);
+  const zoomed = useRef<{ row: number; frac: number; y: number } | null>(null);
   const vz = useRef<VZoom | null>(null);
   const lastClick = useRef<{ id: number; at: number } | null>(null);
   useEffect(() => () => vz.current?.stop(), []);
   useWheel(ref, (factor, clientY) => {
     const el = ref.current;
     if (!el) return;
-    const rows = [...el.querySelectorAll<HTMLElement>(":scope > .trow:not(.add)")];
+    const rows = rowsIn(el);
     const box = el.getBoundingClientRect();
     const i = rows.findIndex((r) => r.getBoundingClientRect().bottom > clientY);
     const row = i < 0 ? rows.length - 1 : i;
     const rb = rows[row]?.getBoundingClientRect();
-    if (rb) anchor.current = { row, frac: (clientY - rb.top) / rb.height, y: clientY - box.top };
+    if (rb) zoomed.current = { row, frac: (clientY - rb.top) / rb.height, y: clientY - box.top };
     if (!vz.current) {
       const base: Record<number, number> = {};
-      tracks.forEach((t, j) => (base[t.id] = rows[j]?.getBoundingClientRect().height ?? 76));
+      for (const r of rows) base[Number(r.dataset.row)] = r.getBoundingClientRect().height;
       const hs = Object.values(base);
       if (!hs.length) return;
       const lo = TRACK_MIN_H / Math.max(...hs);
@@ -528,7 +593,7 @@ export function Editor() {
         const done = Math.abs(Math.log(z.to / z.s)) < 1e-3;
         if (done) z.s = z.to;
         const next: Record<number, number> = {};
-        for (const id in z.base) next[id] = clamp(z.base[id] * z.s, TRACK_MIN_H, TRACK_MAX_H);
+        for (const id in z.base) next[id] = clamp(z.base[id] * z.s, minOf(Number(id)), TRACK_MAX_H);
         setHeights(next);
         if (done) {
           z.stop();
@@ -541,11 +606,11 @@ export function Editor() {
     z.to = clamp(z.to * factor, z.lo, z.hi);
   });
   useLayoutEffect(() => {
-    const a = anchor.current;
+    const a = zoomed.current;
     const el = ref.current;
     if (!a || !el) return;
-    if (!vz.current) anchor.current = null;
-    const r = el.querySelectorAll<HTMLElement>(":scope > .trow:not(.add)")[a.row];
+    if (!vz.current) zoomed.current = null;
+    const r = rowsIn(el)[a.row];
     if (!r) return;
     const rb = r.getBoundingClientRect();
     el.scrollTop += rb.top + a.frac * rb.height - (el.getBoundingClientRect().top + a.y);
@@ -562,7 +627,8 @@ export function Editor() {
     const el = ref.current;
     if (!el) return;
     startReorder(e, {
-      items: [...el.querySelectorAll<HTMLElement>(":scope > .trow:not(.add)")],
+      // A track takes its automation lanes along.
+      items: groupsIn(el),
       from: tracks.findIndex((t) => t.id === id),
       axis: "y",
       container: el,
@@ -572,13 +638,14 @@ export function Editor() {
   };
   // The header's bottom edge resizes the track; Alt resizes every track and
   // a double-click goes back to the default height.
+  const rowsLike = (id: number, all: boolean) => (!all ? [id] : (lanes.some((l) => l.id === id) ? lanes : tracks).map((x) => x.id));
   const resetHeight = (id: number, all: boolean) => {
     vz.current?.stop();
     vz.current = null;
-    anchor.current = null;
+    zoomed.current = null;
     setHeights((h) => {
       const n = { ...h };
-      for (const t of all ? tracks : tracks.filter((t) => t.id === id)) delete n[t.id];
+      for (const x of rowsLike(id, all)) delete n[x];
       return n;
     });
   };
@@ -592,10 +659,10 @@ export function Editor() {
       // second click of a double-click, which is told here rather than by
       // dblclick (the row can shift under the mouse between the two).
       move: (_dx, dy) => {
-        const v = Math.round(clamp(h0 + dy, TRACK_MIN_H, TRACK_MAX_H));
+        const v = Math.round(clamp(h0 + dy, minOf(id), TRACK_MAX_H));
         setHeights((h) => {
           const n = { ...h };
-          for (const t of all ? tracks : tracks.filter((t) => t.id === id)) n[t.id] = v;
+          for (const x of rowsLike(id, all)) n[x] = v;
           return n;
         });
       },
@@ -611,6 +678,14 @@ export function Editor() {
       },
     });
   };
+  const laneRows = (under: number | null) => {
+    const mine = lanes.filter((l) => anchor(l) === under);
+    return mine.map((l, i) => (
+      <div className={`trow auto${heights[l.id] ? " sized" : ""}`} key={l.id} data-row={l.id} style={heights[l.id] ? { height: heights[l.id] } : undefined}>
+        <AutoLane lane={l} onResize={(e) => resize(e, l.id)} onMove={(e) => ref.current && dragLane(e, ref.current, l, under, i === mine.length - 1)} />
+      </div>
+    ));
+  };
   return (
     <div className="editor">
       <div className="corner" />
@@ -625,16 +700,22 @@ export function Editor() {
         onPointerDownCapture={(e) => panWithMiddle(e, ref.current)}
         onMouseDown={(e) => e.button === 1 && e.preventDefault()}
       >
-        {tracks.map((t) => (
-          <div
-            className={`trow${t.muted ? " muted" : ""}${heights[t.id] ? " sized" : ""}`}
-            key={t.id}
-            style={heights[t.id] ? { height: heights[t.id] } : undefined}
-          >
-            <TrackHeader track={t} index={channels.indexOf(t)} onResize={(e) => resize(e, t.id)} onReorder={(e) => reorder(e, t.id)} />
-            <Lane track={t} index={channels.indexOf(t)} />
+        {tracks.map((t, i) => (
+          // The stripe is an attribute: a new order must not rewrite the
+          // classes a reorder's slide has put on (`lib/reorder`).
+          <div className="tgroup" key={t.id} data-group={t.id} data-alt={i % 2 ? "" : undefined}>
+            <div
+              className={`trow${t.muted ? " muted" : ""}${heights[t.id] ? " sized" : ""}`}
+              data-row={t.id}
+              style={heights[t.id] ? { height: heights[t.id] } : undefined}
+            >
+              <TrackHeader track={t} index={channels.indexOf(t)} onResize={(e) => resize(e, t.id)} onReorder={(e) => reorder(e, t.id)} />
+              <Lane track={t} index={channels.indexOf(t)} />
+            </div>
+            {laneRows(t.id)}
           </div>
         ))}
+        {lanes.some((l) => anchor(l) === null) && <div className="tgroup bottom">{laneRows(null)}</div>}
         {/* The ghost track: one dashed drop box over header and lane, like
             the empty project's. The lane under it is the drop target. */}
         <div className="trow add" data-hint="Drop WAV or MP3 files here, each gets a new track">

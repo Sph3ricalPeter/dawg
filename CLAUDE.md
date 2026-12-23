@@ -113,6 +113,18 @@ Plan and spec: the "dawg: design" Claude Doc. UI reference: the design mockup
   compact volume, cables always shown): don't add layout options. Knob
   colours mean a concern: `--k-vol` level, `--k-pan` stereo, `--k-time`
   time and shape. No AI-specific UI in either panel.
+  Automation: `components/AutoLane.tsx` (a lane, its clips, editing the
+  curve), `AutoClipPanel.tsx` (a clip's settings), `ControlMenu.tsx`
+  (right-click on a control, and the control picker). `lib/automation.ts` is
+  the engine's curve maths again (`npm test` checks it against
+  fixtures the engine writes in `crates/dawg-core/tests`), `lib/controls.ts` what can be
+  automated and its units, from the engine's control table. A control
+  becomes automatable with `useAutomation(target, value, name, paint)`
+  (`lib/use-automation.tsx`): the menu, the mark, and `paint`, which
+  `lib/live-controls.ts` calls each frame while its curve moves it. Never
+  re-render React for that. Turning it goes through its `hold` (or
+  `holdIfAutomated`) first. `lib/clip-drag.ts` has the gestures audio and
+  automation clips share.
   Tabs: `components/Tabs.tsx` is the row in the title bar; the session
   store keeps the front tab's `session` and, per tab in the back, what it
   was left showing (view, playhead, selection, EQ), and the waveform cache
@@ -167,7 +179,7 @@ A device kind is plug and play: two files and three lines.
 
 ```bash
 npm run tauri dev
-npm run typecheck && npm run lint && npm run build
+npm run typecheck && npm run lint && npm run build && npm test
 cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 npm run build:dev   # local installable "dawg dev" build

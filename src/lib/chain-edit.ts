@@ -7,6 +7,7 @@
  */
 
 import { MASTER, type Command, type DeviceParams, type DeviceState, type SendState, type TrackState } from "./api";
+import { holdIfAutomated, valueShown } from "./live-controls";
 import { deviceChannel } from "./mixer";
 import { useSession, type Draft } from "@/stores/session-store";
 
@@ -52,14 +53,16 @@ export function setDeviceParams(device: DeviceState, params: DeviceParams, live:
   send(cmd, draft, live);
 }
 
+/** A device's power. Automated, it's held by hand instead. */
 export function setDeviceOn(device: number, on: boolean) {
+  if (holdIfAutomated({ type: "device_on", device }, on ? 1 : 0)) return;
   void store().apply({ type: "set_device", device, on });
 }
 
 /** Turns every device on a channel off, or back on if they all are off. */
 export function bypassAll(chain: DeviceState[]) {
-  const on = chain.every((d) => !d.on);
-  const commands: Command[] = chain.filter((d) => d.on !== on).map((d) => ({ type: "set_device", device: d.id, on }));
+  const on = chain.every((d) => !valueShown({ type: "device_on", device: d.id }));
+  const commands: Command[] = chain.filter((d) => !holdIfAutomated({ type: "device_on", device: d.id }, on ? 1 : 0) && d.on !== on).map((d) => ({ type: "set_device", device: d.id, on }));
   if (commands.length) void store().apply({ type: "batch", commands, label: on ? "Enable all devices" : "Bypass all devices" });
 }
 

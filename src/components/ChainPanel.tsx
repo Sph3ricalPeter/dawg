@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { MASTER, type DeviceState } from "@/lib/api";
+import { MASTER, type DeviceState, type Target } from "@/lib/api";
 import { bypassAll, setDeviceOn } from "@/lib/chain-edit";
 import { startDrag } from "@/lib/drag";
 import { fmtDb } from "@/lib/format";
@@ -7,10 +7,12 @@ import { deviceDef, deviceNames } from "@/devices";
 import { chanLabel, channelName, channelNumber, chainOf, fmtPan, MASTER_COLOR } from "@/lib/mixer";
 import { type MenuAt, under } from "@/lib/popup";
 import { trackColor } from "@/lib/timeline";
+import { useAutomation } from "@/lib/use-automation";
 import { useMasterChain, useSession, useTracks } from "@/stores/session-store";
 import { PanelHead } from "./Dock";
 import { AddDeviceMenu, DeviceMenu, SendMenu, SidechainMenu } from "./RouteMenus";
 import { CloseButton, PowerButton } from "@/ui/Button";
+import { setText } from "@/ui/knob-shape";
 
 const store = useSession.getState;
 
@@ -53,15 +55,23 @@ export function DeviceCard({
   const def = deviceDef(device.kind);
   const sc = device.sidechain;
   const scLabel = session && sc != null ? chanLabel({ ...session, tracks }, sc) : "Off";
+  const auto = useAutomation({ type: "device_on", device: device.id }, device.on ? 1 : 0, `${name} power`, (v, el) => {
+    el.firstElementChild!.classList.toggle("off", !v);
+    el.firstElementChild!.setAttribute("aria-pressed", String(!!v));
+    el.closest(".card")?.classList.toggle("off", !v);
+  });
   const power = (
-    <PowerButton
-      on={device.on}
-      onClick={(e) => {
-        e.stopPropagation();
-        setDeviceOn(device.id, !device.on);
-      }}
-      data-hint={device.on ? "On · click to bypass" : "Bypassed · click to turn on"}
-    />
+    <span className="actl" ref={(el) => auto.attach(el)} onContextMenu={auto.onContextMenu}>
+      <PowerButton
+        on={device.on}
+        onClick={(e) => {
+          e.stopPropagation();
+          setDeviceOn(device.id, !auto.read());
+        }}
+        data-hint={auto.hint(device.on ? "On · click to bypass" : "Bypassed · click to turn on")}
+      />
+      {auto.mark}
+    </span>
   );
   return (
     <div
@@ -93,6 +103,16 @@ export function DeviceCard({
       </div>
       {!folded && <def.Body device={device} color={color} listen={listen} />}
     </div>
+  );
+}
+
+/** A control's value as text, following its automation. */
+function LiveValue({ target, own, name, fmt }: { target: Target; own: number; name: string; fmt: (v: number) => string }) {
+  const auto = useAutomation(target, own, name, (v, el) => setText(el, fmt(v)));
+  return (
+    <b className="mono" ref={(el) => auto.attach(el)} onContextMenu={auto.onContextMenu}>
+      {fmt(own)}
+    </b>
   );
 }
 
@@ -280,11 +300,13 @@ export function ChainPanel() {
           </button>
           <div className="tail">
             <span>
-              Volume<b className="mono">{fmtDb(isMaster ? session.masterDb : track!.gainDb)}</b>
+              Volume
+              <LiveValue key={id} target={{ type: "volume", channel: id }} own={isMaster ? session.masterDb : track!.gainDb} name="Volume" fmt={fmtDb} />
             </span>
             {!isMaster && (
               <span>
-                Pan<b className="mono">{fmtPan(track!.pan)}</b>
+                Pan
+                <LiveValue key={id} target={{ type: "pan", channel: id }} own={track!.pan} name="Pan" fmt={fmtPan} />
               </span>
             )}
             <span className="dim">Not devices: always last, before the sends</span>

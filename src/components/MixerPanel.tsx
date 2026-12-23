@@ -8,6 +8,7 @@ import { knobControl } from "@/lib/knob";
 import { chanLabel, channelName, channelNumber, fmtPan, MASTER_COLOR, wouldLoop } from "@/lib/mixer";
 import { type MenuAt, under } from "@/lib/popup";
 import { trackColor } from "@/lib/timeline";
+import { usePanAutomation, useVolumeAutomation } from "@/lib/use-automation";
 import { useMasterChain, useSession, useTracks } from "@/stores/session-store";
 import { PanelHead } from "./Dock";
 import { Knob } from "@/ui/Knob";
@@ -74,16 +75,20 @@ export function Strip({
   const t = c.track;
   const isMaster = c.id === MASTER;
   const selected = sel === c.id;
+  const volAuto = useVolumeAutomation(c.id, c.db);
+  const panAuto = usePanAutomation(c.id, t?.pan ?? 0);
   const onVol = (db: number, done: boolean) => {
+    if (volAuto.hold(db)) return;
     if (done) return commitDrag();
     if (isMaster) setMasterGain(db, true);
     else setMix(t!, { gain_db: db }, true);
   };
-  const setVol = (db: number) => (isMaster ? setMasterGain(db, false) : setMix(t!, { gain_db: db }, false));
-  const pan = t ? Math.round(t.pan * 100) : 0;
-  const panCtl = knobControl(pan, { rate: 1, min: -100, max: 100, step: 10, res: 1, detent: 4 }, (v, done) =>
-    done ? commitDrag() : t && setMix(t, { pan: v / 100 }, true),
-  );
+  const setVol = (db: number) => volAuto.hold(db) || (isMaster ? setMasterGain(db, false) : setMix(t!, { gain_db: db }, false));
+  const panCtl = knobControl(() => Math.round(panAuto.read() * 100), { rate: 1, min: -100, max: 100, step: 10, res: 1, detent: 4 }, (v, done) => {
+    if (panAuto.hold(v / 100)) return;
+    if (done) commitDrag();
+    else if (t) setMix(t, { pan: v / 100 }, true);
+  });
 
   // The route cell: relative to the selected strip, as in FL.
   const src = sel !== null && sel !== MASTER ? s.tracks.find((x) => x.id === sel) : undefined;
@@ -177,11 +182,17 @@ export function Strip({
         ) : (
           <span
             className="pan"
-            {...panCtl}
-            onDoubleClick={() => t && setMix(t, { pan: 0 }, false)}
-            data-hint={`Pan ${fmtPan(t!.pan)} · drag up or down (Shift fine, Ctrl 10% steps) · double-click centres`}
+            onPointerDown={panCtl.onPointerDown}
+            ref={(el) => {
+              panCtl.ref(el);
+              panAuto.attach(el);
+            }}
+            onContextMenu={panAuto.onContextMenu}
+            onDoubleClick={() => panAuto.hold(0) || (t && setMix(t, { pan: 0 }, false))}
+            data-hint={panAuto.hint(`Pan ${fmtPan(t!.pan)} · drag up or down (Shift fine, Ctrl 10% steps) · double-click centres`)}
           >
-            <Knob f={pan / 100} bipolar size={KNOB.md} color="var(--k-pan)" />
+            <Knob f={t!.pan} bipolar size={KNOB.md} color="var(--k-pan)" />
+            {panAuto.mark}
           </span>
         )}
         <span className="msrow">
@@ -216,6 +227,7 @@ export function Strip({
           hint={isMaster ? "Master volume" : "Volume"}
           onDrag={onVol}
           onSet={setVol}
+          live={volAuto}
           after={<div className="mtr" data-mtr={c.index} />}
         />
       </div>

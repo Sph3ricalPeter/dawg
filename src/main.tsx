@@ -1,6 +1,7 @@
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import { loadSettings } from "@/lib/settings";
+import { loadControls } from "@/lib/control-table";
 import { loadViews } from "@/lib/view-memory";
 import { loadLibrary } from "@/stores/library-store";
 // Manrope (OFL, Google) ships with the app as one variable font, so text
@@ -16,7 +17,7 @@ void document.fonts?.load('500 10px "Manrope Variable"');
 
 // The stores read their saved settings as they are created, so App (and
 // with it every store) is imported only once the settings are in.
-void Promise.all([loadSettings(), loadViews(), loadLibrary()])
+void Promise.all([loadSettings(), loadViews(), loadLibrary(), loadControls()])
   .then(() => import("./App"))
   .then(({ App }) =>
     createRoot(document.getElementById("root")!).render(

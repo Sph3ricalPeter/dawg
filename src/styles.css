@@ -620,6 +620,7 @@ body.panning * {
   overflow-y: auto;
   overflow-x: hidden;
   min-height: 0;
+  position: relative;
 }
 /* 76 px tracks as in the mockup, a lone track too (resize it for room). */
 .trow {
@@ -629,6 +630,15 @@ body.panning * {
   display: grid;
   grid-template-columns: var(--hdr-w) minmax(0, 1fr);
   border-bottom: 1px solid var(--line);
+}
+/* A track and the automation lanes under it, which move together. */
+.tgroup {
+  flex: none;
+  display: flex;
+  flex-direction: column;
+}
+.trow.auto {
+  flex-basis: 56px;
 }
 .trow.sized {
   flex: none;
@@ -699,7 +709,7 @@ body.panning * {
 .addbox .addbtn + .addbtn {
   margin-left: -8px;
 }
-.trow:nth-child(even):not(.add) .lane {
+.tgroup[data-alt] .lane {
   background: var(--bg-2);
 }
 .trow.muted .clip {
@@ -790,7 +800,7 @@ body.panning * {
   border-right: 1px solid var(--line-strong);
   min-height: 0;
 }
-.trow:nth-child(even):not(.add) .th {
+.tgroup[data-alt] .th {
   background: var(--bg-3b);
 }
 .th .ti {
@@ -890,6 +900,7 @@ body.rsizing * {
 }
 /* The shared volume control (components/Volume.tsx): knob, value, meter. */
 .vol {
+  position: relative;
   display: flex;
   align-items: center;
   gap: 4px;
@@ -960,6 +971,7 @@ body.rsizing * {
   padding: 0 3px;
 }
 .pan {
+  position: relative;
   width: 26px;
   height: 26px;
   flex: none;
@@ -971,6 +983,49 @@ body.rsizing * {
 }
 .warn-note {
   color: var(--warn);
+}
+
+/* An automation lane's header: set in from the tracks, whose controls it
+   doesn't have (components/AutoLane.tsx). */
+.th.auto {
+  align-items: center;
+  gap: var(--sp-3);
+  padding: 0 var(--sp-4) 0 var(--sp-6);
+  cursor: grab;
+}
+.th.auto .an {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-dim);
+}
+.th.auto .rn {
+  flex: 1;
+  min-width: 0;
+  font: inherit;
+  background: var(--bg-0);
+  color: var(--text);
+  border: 1px solid var(--line-strong);
+  padding: 0 var(--sp-2);
+}
+.lane.auto.off .clip {
+  opacity: 0.35;
+}
+.trow.moving {
+  opacity: 0.5;
+}
+/* Where a dragged lane goes. */
+.laneins {
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 0;
+  height: 2px;
+  z-index: 8;
+  background: var(--auto);
+  pointer-events: none;
 }
 
 /* lane and clip */
@@ -1076,6 +1131,47 @@ body.rsizing * {
   overflow: hidden;
   text-overflow: ellipsis;
   font-weight: var(--fw-semi);
+}
+/* An automation clip: hollow points, filled while it's selected, and a dot
+   on each segment that bends it. A point wins over the trim zones, those
+   over the title, and the title over a handle. */
+.clip.auto .ep {
+  background: var(--bg-0);
+  border-color: var(--env);
+  z-index: 3;
+}
+.clip.auto.sel .ep {
+  background: var(--env);
+}
+.clip.auto .ep.on {
+  background: var(--auto);
+  box-shadow: 0 0 0 1px var(--env);
+}
+.clip.auto .edge {
+  z-index: 2;
+}
+.clip.auto .ct {
+  position: relative;
+  z-index: 1;
+}
+.clip.auto .th2 {
+  position: absolute;
+  width: 11px;
+  height: 11px;
+  margin: -5.5px 0 0 -5.5px;
+  display: grid;
+  place-items: center;
+  cursor: ns-resize;
+}
+.clip.auto .th2::before {
+  content: "";
+  width: 5px;
+  height: 5px;
+  border-radius: var(--r-round);
+  background: var(--auto);
+}
+.clip.auto .th2:hover::before {
+  transform: scale(1.4);
 }
 /* A project's file that wasn't found, as in the UX spec: hatched red, with
    Locate in the title. */
@@ -1776,6 +1872,17 @@ body.rsizing * {
   stroke: var(--text);
   fill: none;
   stroke-width: 1.4;
+}
+.clippanel .fld {
+  flex: 1;
+  min-width: 0;
+  height: 22px;
+  font: var(--nw) var(--fs-md) var(--mono);
+  background: var(--bg-0);
+  color: var(--text);
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-md);
+  padding: 0 var(--sp-3);
 }
 .clippanel .acts {
   padding: 4px;
@@ -3401,6 +3508,7 @@ body.sizing-v * {
   color: var(--text-dim);
 }
 .sendk {
+  position: relative;
   display: inline-flex;
   cursor: ns-resize;
   flex: none;
@@ -3629,12 +3737,17 @@ body.sizing-v * {
   font-size: var(--fs-xs);
   color: var(--gr);
 }
+/* A control with its automation mark at the corner. */
+.actl {
+  position: relative;
+  display: grid;
+}
 .tgl {
   display: flex;
   flex-direction: column;
   gap: 5px;
 }
-.tgl button {
+.tgl button:not(.amark) {
   height: 20px;
   padding: 0 8px;
   border: 1px solid var(--line-strong);
@@ -3807,7 +3920,11 @@ body.sizing-v * {
 .strips.reorder .sname {
   cursor: grabbing;
 }
-/* Drag-to-reorder (lib/reorder.ts): the others slide aside. */
+/* Drag-to-reorder (lib/reorder.ts): the others slide aside, and nothing in
+   them shows over the dragged one. */
+.reorder > .ritem {
+  isolation: isolate;
+}
 .reorder > .ritem {
   transition: transform 0.14s ease-out;
 }

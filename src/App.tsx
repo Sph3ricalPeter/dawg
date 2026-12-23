@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { isTauri } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
@@ -7,6 +7,7 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import { Browser } from "@/components/Browser";
 import { browserKey } from "@/lib/browser-keys";
 import { ClipPanel } from "@/components/ClipPanel";
+import { ControlMenu } from "@/components/ControlMenu";
 import { Dialogs } from "@/components/Dialogs";
 import { TooltipLayer } from "@/components/Tooltip";
 import { Dock } from "@/components/Dock";
@@ -36,14 +37,14 @@ import {
 } from "@/lib/actions";
 import { followAgent, useAgent } from "@/lib/agent";
 import { getAppInfo, type AppInfo } from "@/lib/app-info";
-import { dropTarget, setDropHover } from "@/lib/drop";
+import { dropTarget, refuseDrop, setDropHover } from "@/lib/drop";
 import { DropGhost } from "@/components/DropGhost";
 import { fmtFormat } from "@/lib/format";
 import { everyFrameAtMost } from "@/lib/frame-loop";
 import { isFloating, type PanelId } from "@/lib/layout";
 import { useBrowser } from "@/stores/browser-store";
 import { useLayout } from "@/stores/layout-store";
-import { frontName, useSession } from "@/stores/session-store";
+import { findAuto, frontName, useSession } from "@/stores/session-store";
 import { CHECK_INTERVAL_MS, DEV_CHECK_INTERVAL_MS, useUpdaterStore } from "@/stores/updater-store";
 
 export function EmptyState({ dropping }: { dropping: boolean }) {
@@ -178,6 +179,16 @@ function isTyping(e: KeyboardEvent): boolean {
   return !!t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.isContentEditable);
 }
 
+/** Del: the selected point of an automation curve, else the selected clips. */
+function deleteSelection() {
+  const s = useSession.getState();
+  const point = s.autoPoint;
+  const clip = point && s.session && findAuto(s.session, point.clip)?.clip;
+  if (!clip || !s.envEdit) return void s.deleteClips(s.selected);
+  if (clip.points.length < 2) return s.showToast("A curve keeps at least one point: delete the clip instead");
+  void s.apply({ type: "set_automation", clip: clip.id, points: clip.points.filter((_, i) => i !== point.index) });
+}
+
 /** Keyboard shortcuts from the UX spec that apply to a scratch session. */
 function useShortcuts() {
   useEffect(() => {
@@ -222,7 +233,7 @@ function useShortcuts() {
       else if (ctrl && (k === "=" || k === "+")) s.zoomAt(s.width / 2, 0.5);
       else if (ctrl && k === "-") s.zoomAt(s.width / 2, 2);
       else if (!ctrl && e.key === " ") void s.togglePlay();
-      else if (!ctrl && (e.key === "Delete" || e.key === "Backspace")) void s.deleteClips(s.selected);
+      else if (!ctrl && (e.key === "Delete" || e.key === "Backspace")) deleteSelection();
       else if (!ctrl && !e.altKey && (k === "f" || k === "l") && browserKey(k)) {
         // Over the Browser, F favourites the previewed file and L opens its labels.
       } else if (!ctrl && k === "e" && s.session) s.toggleEnvEdit();
@@ -274,7 +285,7 @@ function usePlayheadPolling() {
 
 /** Where a drop at window point (x, y) lands: onto a track at a time, or
  * onto new tracks. */
-export type DropState = { files: number; track: string | null } | null;
+export type DropState = { files: number; track: string | null; refused: boolean } | null;
 
 /** Dropped files open, or join the open session; the close button asks
  * about edits. */
@@ -303,10 +314,10 @@ function useWindowEvents(setDrop: (d: DropState) => void) {
         if (p.type === "enter") {
           dragged = p.paths.filter(isAudio);
           files = dragged.length;
-          setDrop({ files, track: files === 1 ? trackName(at(p.position).track) : null });
+          setDrop({ files, track: files === 1 ? trackName(at(p.position).track) : null, refused: at(p.position).refused });
           hover(p.position);
         } else if (p.type === "over") {
-          setDrop({ files, track: files === 1 ? trackName(at(p.position).track) : null });
+          setDrop({ files, track: files === 1 ? trackName(at(p.position).track) : null, refused: at(p.position).refused });
           hover(p.position);
         } else if (p.type === "leave") {
           setDrop(null);
@@ -337,6 +348,7 @@ function useWindowEvents(setDrop: (d: DropState) => void) {
             return;
           }
           const t = at(p.position);
+          if (t.refused) return refuseDrop();
           // One file goes where it's dropped; several get a track each.
           void s.importFiles(audio, { track: audio.length === 1 ? t.track : null, start: t.over ? t.start : 0 });
         }
@@ -431,10 +443,17 @@ export function App() {
   useWindowEvents(setDrop);
   useWindowTitle(info);
 
+  const over = useRef<HTMLElement | null>(null);
   const onOver = (e: React.MouseEvent) => {
-    const el = (e.target as HTMLElement).closest<HTMLElement>("[data-hint]");
-    setHint(el?.dataset.hint ?? "");
+    over.current = (e.target as HTMLElement).closest<HTMLElement>("[data-hint]");
+    setHint(over.current?.dataset.hint ?? "");
   };
+  // Turning a control by hand changes what its hint says, under a mouse
+  // that hasn't moved to another one.
+  const overrides = useSession((s) => s.overrides.length);
+  useEffect(() => {
+    if (over.current?.isConnected) setHint(over.current.dataset.hint ?? "");
+  }, [overrides]);
 
   return (
     <div className="app" onMouseOver={onOver} onContextMenu={(e) => e.preventDefault()}>
@@ -445,11 +464,13 @@ export function App() {
         <>
           <TimelineHead />
           <main className="arrangement">
-            {session && (session.scratch || session.tracks.length > 0) ? <Editor /> : <EmptyState dropping={dropping} />}
+            {session && (session.scratch || session.tracks.length > 0 || session.automationLanes.length > 0) ? <Editor /> : <EmptyState dropping={dropping} />}
             <DropGhost />
             {session && drop && (
               <div className="dropbar">
-                {drop.track
+                {drop.refused
+                  ? "Audio goes on a track, not on an automation lane"
+                  : drop.track
                   ? `Drop to add it to ${drop.track} where you let go`
                   : drop.files > 1
                     ? `Drop to add ${drop.files} files, each on a new track`
@@ -464,6 +485,7 @@ export function App() {
       {createPortal(session ? <ChainPanel /> : null, panelHost("chain"))}
       <StatusBar hint={hint} />
       <ClipPanel />
+      <ControlMenu />
       <Dialogs />
       <ExportDialog />
       <RecoverDialog />

@@ -2,15 +2,20 @@ import { create } from "zustand";
 import {
   api,
   apiMessage,
+  type AutoClipState,
+  type AutoLaneState,
   type ClipState,
   type DeviceState,
   type Command,
   type Front,
   type TabInfo,
   type Placement,
+  type Override,
   type SessionState,
+  type Target,
   type TrackState,
 } from "@/lib/api";
+import { targetKey } from "@/lib/automation";
 import { clamp, shiftEnvelope, srcAt } from "@/lib/format";
 import { Clock } from "@/lib/frame-loop";
 import { SNAPS, snapFrames, type Snap, type Units } from "@/lib/grid";
@@ -74,14 +79,22 @@ export type Draft =
   /** A clip as it is being moved, trimmed or reshaped; `track` is where it
    * sits now. `ghost` shows the source audio the clip leaves out. */
   | { kind: "clip"; track: number; clip: ClipState; ghost?: boolean }
-  /** Several clips being moved together. */
-  | { kind: "clips"; items: { track: number; clip: ClipState }[] }
+  /** Several clips being moved together, automation clips among them. */
+  | { kind: "clips"; items: { track: number; clip: ClipState }[]; autos: AutoItem[] }
+  /** Automation clips as they are being moved, trimmed or reshaped. */
+  | { kind: "auto"; autos: AutoItem[] }
   | { kind: "track"; track: TrackState }
   /** The master volume, in dB. */
   | { kind: "master"; db: number }
   /** The master's device chain as it is being edited. */
   | { kind: "masterChain"; chain: DeviceState[] }
   | { kind: "tempo"; bpm: number };
+
+/** An automation clip, and the lane it's on. */
+export interface AutoItem {
+  lane: number;
+  clip: AutoClipState;
+}
 
 interface SessionStore {
   /** Open sessions, in tab order. The front one's name and dirty mark come
@@ -105,12 +118,23 @@ interface SessionStore {
   renameTab: (id: number, label: string | null) => void;
   session: SessionState | null;
   draft: Draft | null;
-  /** Selected clip ids. */
+  /** Selected clip ids, automation clips' too (ids are the project's own). */
   selected: number[];
+  /** The selected point of an automation curve: Del deletes it. */
+  autoPoint: { clip: number; index: number } | null;
+  selectPoint: (p: { clip: number; index: number } | null) => void;
+  /** Automated controls held by hand until "Back to automation". */
+  overrides: Override[];
+  /** Holds an automated control at `value` (real units) and plays it; the
+   * curve does nothing to it until it's released. */
+  hold: (target: Target, value: number) => void;
+  /** "Back to automation", for one control or (null) every one. */
+  release: (target: Target | null) => Promise<void>;
   view: View;
   /** Lane width in CSS pixels. */
   width: number;
-  /** Track heights the user set, by track id; the rest use the default. */
+  /** Heights the user set, by track or automation lane id; the rest use the
+   * default. */
   heights: Record<number, number>;
   setHeights: (h: Record<number, number> | ((h: Record<number, number>) => Record<number, number>)) => void;
   playhead: number;
@@ -243,6 +267,14 @@ export function enqueue<T>(job: () => Promise<T>): Promise<T> {
 let pending: Command | null = null;
 let lastDrag: Command | null = null;
 let toastSeq = 0;
+/** Controls turned by hand whose newest value isn't sent yet, by target. */
+const holding = new Map<string, Override>();
+
+/** `list` with what is being turned right now on top. */
+function withHolding(list: Override[]): Override[] {
+  if (!holding.size) return list;
+  return [...list.filter((o) => !holding.has(targetKey(o.target))), ...holding.values()];
+}
 
 /** Shortest clip a trim can leave, in frames (`dawg_core::command::MIN_CLIP`). */
 export const MIN_LEN = 16;
@@ -296,10 +328,25 @@ export function findClip(s: SessionState, id: number): { track: TrackState; clip
   return allClips(s).find((c) => c.clip.id === id) ?? null;
 }
 
+/** Every automation clip, with its lane. */
+export function allAutos(s: SessionState): { lane: AutoLaneState; clip: AutoClipState }[] {
+  return s.automationLanes.flatMap((lane) => lane.clips.map((clip) => ({ lane, clip })));
+}
+
+export function findAuto(s: SessionState, id: number): { lane: AutoLaneState; clip: AutoClipState } | null {
+  return allAutos(s).find((c) => c.clip.id === id) ?? null;
+}
+
+/** The ids of every clip, audio and automation. */
+function clipIds(s: SessionState | null): Set<number> {
+  return new Set(s ? [...allClips(s), ...allAutos(s)].map((c) => c.clip.id) : []);
+}
+
 /** End of the last clip, muted or not: where playback loops back. */
 export function songEnd(s: SessionState): number {
   let end = 0;
   for (const { clip } of allClips(s)) end = Math.max(end, clip.start + clip.len);
+  for (const { clip } of allAutos(s)) end = Math.max(end, clip.start + clip.length);
   return end;
 }
 
@@ -332,14 +379,12 @@ export function scrollSpan(s: SessionState, view: View, width: number): number {
 
 /** End of the last clip, muted or not, or of the original file. */
 export function timelineEnd(s: SessionState): number {
-  let end = s.frames;
-  for (const { clip } of allClips(s)) end = Math.max(end, clip.start + clip.len);
-  return end;
+  return Math.max(s.frames, songEnd(s));
 }
 
 /** The tracks as they should be drawn right now, with any drag applied. */
 export function shownTracks(s: SessionState, draft: Draft | null): TrackState[] {
-  if (!draft || draft.kind === "master" || draft.kind === "masterChain" || draft.kind === "tempo") return s.tracks;
+  if (!draft || (draft.kind !== "track" && draft.kind !== "clip" && draft.kind !== "clips")) return s.tracks;
   if (draft.kind === "track") {
     return s.tracks.map((t) => (t.id === draft.track.id ? { ...draft.track, clips: t.clips } : t));
   }
@@ -351,6 +396,24 @@ export function shownTracks(s: SessionState, draft: Draft | null): TrackState[] 
     return { ...t, clips: [...t.clips.filter((c) => !ids.has(c.id)), ...mine] };
   });
 }
+
+/** The automation lanes as they should be drawn (and followed) right now,
+ * with any drag applied. The same input gives the same array back, so what
+ * is worked out from it can be kept. */
+export function shownLanes(s: SessionState, draft: Draft | null): AutoLaneState[] {
+  const autos = draft?.kind === "auto" || draft?.kind === "clips" ? draft.autos : null;
+  if (!autos?.length) return s.automationLanes;
+  if (lanesShown?.lanes === s.automationLanes && lanesShown.autos === autos) return lanesShown.shown;
+  const ids = new Set(autos.map((it) => it.clip.id));
+  const shown = s.automationLanes.map((l) => {
+    const mine = autos.filter((it) => it.lane === l.id).map((it) => it.clip);
+    if (!mine.length && !l.clips.some((c) => ids.has(c.id))) return l;
+    return { ...l, clips: [...l.clips.filter((c) => !ids.has(c.id)), ...mine] };
+  });
+  lanesShown = { lanes: s.automationLanes, autos, shown };
+  return shown;
+}
+let lanesShown: { lanes: AutoLaneState[]; autos: AutoItem[]; shown: AutoLaneState[] } | null = null;
 
 export const useSession = create<SessionStore>((set, get) => ({
   tabs: [],
@@ -429,6 +492,35 @@ export const useSession = create<SessionStore>((set, get) => ({
   session: null,
   draft: null,
   selected: [],
+  autoPoint: null,
+  selectPoint: (p) => set({ autoPoint: p }),
+  overrides: [],
+  hold: (target, value) => {
+    if (!get().session) return;
+    const key = targetKey(target);
+    const fresh = !holding.has(key);
+    holding.set(key, { target, value });
+    set({ overrides: withHolding(get().overrides) });
+    if (!fresh) return;
+    // As a drag: one call at a time, with the newest value by then.
+    void enqueue(async () => {
+      const o = holding.get(key);
+      holding.delete(key);
+      if (o) set({ overrides: withHolding(await api.setOverride(o.target, o.value)) });
+    }).catch((e) => {
+      get().showToast(apiMessage(e), { error: true });
+      void api.sessionState().then((s) => s && set({ overrides: s.overrides }));
+    });
+  },
+  release: async (target) => {
+    if (target) holding.delete(targetKey(target));
+    else holding.clear();
+    try {
+      set({ overrides: await enqueue(() => api.clearOverride(target)) });
+    } catch (e) {
+      get().showToast(apiMessage(e), { error: true });
+    }
+  },
   view: { start: 0, fpp: 100 },
   width: 800,
   heights: {},
@@ -515,7 +607,7 @@ export const useSession = create<SessionStore>((set, get) => ({
       const before = new Map(get().session!.tracks.map((t) => [t.id, t]));
       const r = await enqueue(() => api.importFiles(paths, { ...at, categories }));
       const grew = timelineEnd(r.state) > timelineEnd(get().session!);
-      set({ session: r.state, draft: null, selected: r.imported.clips });
+      set({ session: r.state, draft: null, selected: r.imported.clips, autoPoint: null, overrides: withHolding(r.state.overrides) });
       const sorted = r.state.tracks.filter((t) => t.category && !before.get(t.id)?.category);
       if (sorted.length === 1) {
         const t = sorted[0];
@@ -675,10 +767,11 @@ export const useSession = create<SessionStore>((set, get) => ({
 
   select: (clip, toggle = false) => {
     if (clip === null) {
-      if (!toggle) set({ selected: [] });
+      if (!toggle) set({ selected: [], autoPoint: null });
       return;
     }
     const sel = get().selected;
+    if (get().autoPoint && (toggle || get().autoPoint?.clip !== clip)) set({ autoPoint: null });
     if (toggle) {
       set({ selected: sel.includes(clip) ? sel.filter((c) => c !== clip) : [...sel, clip] });
     } else if (!sel.includes(clip) || sel.length > 1) {
@@ -686,18 +779,19 @@ export const useSession = create<SessionStore>((set, get) => ({
     }
   },
 
-  setSelected: (ids) => set({ selected: ids }),
+  setSelected: (ids) => set({ selected: ids, autoPoint: null }),
 
   selectAll: () => {
     const s = get().session;
-    if (s) set({ selected: allClips(s).map((c) => c.clip.id) });
+    if (s) set({ selected: [...clipIds(s)], autoPoint: null });
   },
 
   deleteClips: async (ids) => {
-    if (!ids.length) return;
+    const s = get().session;
+    if (!ids.length || !s) return;
     const ok = await get().apply({
       type: "batch",
-      commands: ids.map((clip) => ({ type: "delete_clip" as const, clip })),
+      commands: ids.map((clip) => ({ type: findAuto(s, clip) ? ("delete_automation" as const) : ("delete_clip" as const), clip })),
     });
     if (ok) {
       get().showToast(ids.length > 1 ? `Deleted ${ids.length} clips` : "Deleted the clip", {
@@ -712,31 +806,40 @@ export const useSession = create<SessionStore>((set, get) => ({
       get().showToast("Select a clip to duplicate");
       return;
     }
-    const before = new Set(allClips(get().session!).map((c) => c.clip.id));
+    const old = get().session!;
+    const before = clipIds(old);
     const ok = await get().apply({
       type: "batch",
-      commands: ids.map((clip) => ({ type: "duplicate_clip" as const, clip })),
+      commands: ids.map((clip) => ({ type: findAuto(old, clip) ? ("duplicate_automation" as const) : ("duplicate_clip" as const), clip })),
     });
     const s = get().session;
-    if (ok && s) set({ selected: allClips(s).map((c) => c.clip.id).filter((id) => !before.has(id)) });
+    if (ok && s) set({ selected: [...clipIds(s)].filter((id) => !before.has(id)), autoPoint: null });
   },
 
   splitAtPlayhead: async () => {
     const { session, selected, playhead } = get();
     if (!session) return;
-    // The selected clips under the playhead, or every clip there if none is.
+    // The selected clips under the playhead, or every audio clip there if
+    // none is: automation is only split when it's selected.
+    const inside = (start: number, len: number) => playhead > start + MIN_LEN && playhead < start + len - MIN_LEN;
     const under = allClips(session)
       .map((c) => c.clip)
-      .filter((c) => playhead > c.start + MIN_LEN && playhead < c.start + c.len - MIN_LEN);
+      .filter((c) => inside(c.start, c.len));
     const picked = under.filter((c) => selected.includes(c.id));
-    const cut = picked.length ? picked : under;
-    if (!cut.length) {
+    const autos = allAutos(session)
+      .map((c) => c.clip)
+      .filter((c) => selected.includes(c.id) && inside(c.start, c.length));
+    const cut = picked.length || autos.length ? picked : under;
+    if (!cut.length && !autos.length) {
       get().showToast("Put the playhead inside a clip to split it");
       return;
     }
     await get().apply({
       type: "batch",
-      commands: cut.map((c) => ({ type: "split_clip" as const, clip: c.id, at: Math.round(playhead) })),
+      commands: [
+        ...cut.map((c) => ({ type: "split_clip" as const, clip: c.id, at: Math.round(playhead) })),
+        ...autos.map((c) => ({ type: "split_automation" as const, clip: c.id, at: Math.round(playhead) })),
+      ],
     });
   },
 
@@ -837,8 +940,11 @@ export const useSession = create<SessionStore>((set, get) => ({
     // The selected clips, or every clip; each keeps only what's in the range.
     const clips = allClips(session).map((c) => c.clip);
     const picked = clips.filter((c) => selected.includes(c.id));
+    const autos = allAutos(session).map((c) => c.clip);
+    const pickedAutos = autos.filter((c) => selected.includes(c.id));
+    const every = !picked.length && !pickedAutos.length;
     const commands: Command[] = [];
-    for (const c of picked.length ? picked : clips) {
+    for (const c of every ? clips : picked) {
       const s = Math.max(a, c.start);
       const e = Math.min(b, c.start + c.len);
       if (e - s < MIN_LEN) {
@@ -853,7 +959,18 @@ export const useSession = create<SessionStore>((set, get) => ({
         }
       }
     }
-    if (commands.every((c) => c.type === "delete_clip")) {
+    for (const c of every ? autos : pickedAutos) {
+      const s = Math.max(a, c.start);
+      const e = Math.min(b, c.start + c.length);
+      if (e - s >= MIN_LEN) {
+        if (s !== c.start || e !== c.start + c.length) commands.push({ type: "trim_automation", clip: c.id, start: s, length: e - s });
+      } else if (!every || c.start >= b) {
+        commands.push({ type: "delete_automation", clip: c.id });
+      }
+      // One that ended before the range still holds its control's value in
+      // it, so cropping everything keeps it.
+    }
+    if (commands.every((c) => c.type === "delete_clip" || c.type === "delete_automation")) {
       get().showToast("The range doesn't overlap any clip");
       return;
     }
@@ -939,9 +1056,20 @@ export const useSession = create<SessionStore>((set, get) => ({
   setDialog: (d) => set({ dialog: d }),
 
   adopt: (s) => {
-    const ids = new Set(s ? allClips(s).map((c) => c.clip.id) : []);
-    const before = get().session;
-    set({ session: s, draft: null, selected: get().selected.filter((id) => ids.has(id)) });
+    const ids = clipIds(s);
+    const { session: before, draft, autoPoint, clipPanel } = get();
+    // A selected point stays while its curve has as many points as were
+    // shown: after an undo, say, its place may be another point's.
+    const points = (from: AutoLaneState[]) => from.flatMap((l) => l.clips).find((c) => c.id === autoPoint?.clip)?.points.length;
+    const same = s && before && points(shownLanes(before, draft)) === points(s.automationLanes);
+    set({
+      session: s,
+      draft: null,
+      overrides: withHolding(s?.overrides ?? []),
+      selected: get().selected.filter((id) => ids.has(id)),
+      autoPoint: autoPoint && ids.has(autoPoint.clip) && same ? autoPoint : null,
+      clipPanel: clipPanel && ids.has(clipPanel.clip) ? clipPanel : null,
+    });
     // The loop follows the last clip's end.
     if (s && before && songEnd(s) !== songEnd(before)) void get().retarget();
   },
@@ -1003,7 +1131,8 @@ function show(f: Front, recovered = false) {
   }
   for (const id of memos.keys()) if (!f.tabs.some((t) => t.id === id)) memos.delete(id);
   const same = f.active === st.activeTab;
-  useSession.setState({ tabs: f.tabs, activeTab: f.active, clipPanel: null });
+  holding.clear();
+  useSession.setState({ tabs: f.tabs, activeTab: f.active, clipPanel: null, autoPoint: null, overrides: f.state?.overrides ?? [] });
   const s = f.state;
   if (!s) {
     follow(null, readView);
@@ -1029,7 +1158,7 @@ function show(f: Front, recovered = false) {
   restored = true;
   tracksScroll.top = m.scrollTop;
   tracksScroll.pending = m.scrollTop;
-  const ids = new Set(allClips(s).map((c) => c.clip.id));
+  const ids = clipIds(s);
   useSession.setState({
     session: s,
     draft: null,
@@ -1077,7 +1206,7 @@ function start(s: SessionState, recovered = false) {
   const st = useSession.getState();
   const limit = timelineLimit(s);
   const playhead = v ? Math.round(clamp(v.playhead, 0, limit)) : 0;
-  const ids = new Set(s.tracks.map((t) => t.id));
+  const ids = new Set([...s.tracks, ...s.automationLanes].map((t) => t.id));
   const heights: Record<number, number> = {};
   for (const [id, h] of Object.entries(v?.heights ?? {})) if (ids.has(Number(id))) heights[Number(id)] = h;
   restored = !!v;
@@ -1124,6 +1253,12 @@ export function useTracks(): TrackState[] {
   const draft = useSession((s) => s.draft);
   return session ? shownTracks(session, draft) : [];
 }
+
+/** The automation lanes as they should be drawn right now. */
+export function useLanes(): AutoLaneState[] {
+  return useSession((s) => (s.session ? shownLanes(s.session, s.draft) : NO_LANES));
+}
+const NO_LANES: AutoLaneState[] = [];
 
 /** The master's chain as it should be drawn right now. */
 export function useMasterChain(): DeviceState[] {

@@ -41,6 +41,7 @@ function Transport() {
   const playing = useSession((s) => s.playing);
   const loop = useSession((s) => s.loop);
   const hasRange = useSession((s) => !!s.range);
+  const held = useSession((s) => s.overrides.length);
   const canUndo = useSession((s) => !!s.session?.canUndo);
   const canRedo = useSession((s) => !!s.session?.canRedo);
   // The step each button would take: the last edit, and the next undone one.
@@ -85,6 +86,15 @@ function Transport() {
           onClick={() => store().toggleLoop()}
           icon="loop"
         />
+        {held > 0 && (
+          <ToolButton
+            className="toauto"
+            aria-label="Back to automation"
+            data-tip={`Back to automation · ${held} control${held === 1 ? " is" : "s are"} held by hand`}
+            onClick={() => void store().release(null)}
+            icon="to-auto"
+          />
+        )}
       </div>
       <div className="tg">
         <Lcd />

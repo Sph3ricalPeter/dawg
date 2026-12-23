@@ -59,9 +59,9 @@ export const filter: DeviceDef<"filter"> = {
       <div className="cbody fltbody" style={{ ["--c" as string]: color }}>
         <FilterGraph device={device} color={color} reset={{ cutoffHz: defaults.cutoffHz, q: defaults.q }} />
         <div className="fltrow">
-          <Choice device={device} params={p} name="type" options={TYPES} cols={2} change={change} />
+          <Choice device={device} params={p} name="type" title="Type" options={TYPES} cols={2} change={change} />
           <Knobs device={device} params={p} defs={KNOBS} defaults={defaults} cols={2} />
-          <Choice device={device} params={p} name="slope" options={SLOPES} />
+          <Choice device={device} params={p} name="slope" title="Slope" options={SLOPES} />
         </div>
       </div>
     );

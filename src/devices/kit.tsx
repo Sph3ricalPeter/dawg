@@ -5,14 +5,17 @@
  */
 
 import { useEffect, useRef } from "react";
-import type { DeviceParams, DeviceState } from "@/lib/api";
+import type { ControlInfo, DeviceKind, DeviceParams, DeviceState } from "@/lib/api";
+import { travelOf, valueOf } from "@/lib/automation";
 import { commitDrag, setDeviceParams } from "@/lib/chain-edit";
-import { fmtHz } from "@/lib/eq";
-import { clamp, fmtDb } from "@/lib/format";
+import { deviceControl, fmtControl } from "@/lib/controls";
+import { clamp } from "@/lib/format";
 import { onFrame } from "@/lib/frame-loop";
-import { type KnobControl, knobControl } from "@/lib/knob";
+import { knobControl } from "@/lib/knob";
+import { useAutomation } from "@/lib/use-automation";
 import { useSession } from "@/stores/session-store";
 import { type Concern, KnobField } from "@/ui/Knob";
+import { setText, turnKnob } from "@/ui/knob-shape";
 import { RELEASE_DB } from "@/ui/meter-law";
 import { KNOB, token } from "@/ui/tokens";
 
@@ -37,75 +40,95 @@ export interface ParamDef<K extends string> {
 const choiceAt = (d: ParamDef<string>, v: number) =>
   d.choices!.reduce((best, c, i) => (Math.abs(c.v - v) < Math.abs(d.choices![best].v - v) ? i : best), 0);
 
-const norm = (d: ParamDef<string>, v: number) =>
-  d.choices ? choiceAt(d, v) / (d.choices.length - 1) : d.log ? Math.log(v / d.min) / Math.log(d.max / d.min) : (v - d.min) / (d.max - d.min);
-const denorm = (d: ParamDef<string>, n: number) =>
-  d.choices ? d.choices[Math.round(clamp(n, 0, 1) * (d.choices.length - 1))].v : (d.log ? d.min * Math.pow(d.max / d.min, n) : d.min + n * (d.max - d.min));
+const UNITS: Record<ParamDef<string>["unit"], ControlInfo["unit"]> = {
+  dB: "db",
+  "dB span": "db_span",
+  ms: "ms",
+  s: "seconds",
+  Hz: "hz",
+  ":1": "ratio",
+  "%": "percent",
+  "x%": "percent",
+  travel: "resonance",
+};
 
-/** A value as its knob reads it. */
-function fmtParam(d: ParamDef<string>, v: number): string {
-  if (d.choices) return d.choices[choiceAt(d, v)].label;
-  switch (d.unit) {
-    case "dB":
-      return fmtDb(v);
-    case "dB span":
-      return `${v.toFixed(1)} dB`;
-    case "ms":
-      return v < 10 ? `${v.toFixed(1)} ms` : v < 1000 ? `${Math.round(v)} ms` : `${(v / 1000).toFixed(2)} s`;
-    case "s":
-      return v < 10 ? `${v.toFixed(2)} s` : `${v.toFixed(1)} s`;
-    case "Hz":
-      return fmtHz(v);
-    case ":1":
-      return `${v < 10 ? v.toFixed(1) : Math.round(v)}:1`;
-    case "%":
-      return `${Math.round(v * 100)}%`;
-    case "x%":
-      return `${Math.round(v * 100)}%`;
-    case "travel":
-      return `${Math.round(norm(d, v) * 100)}%`;
-  }
+/** The control as the engine has it, so a knob turns exactly as its
+ * automation does. `ParamDef`'s own range stands in where there is no
+ * engine (the design kit's page). */
+function infoOf(kind: DeviceKind, d: ParamDef<string>): ControlInfo {
+  return (
+    deviceControl(kind, d.key) ?? {
+      key: d.key,
+      name: d.label,
+      unit: UNITS[d.unit],
+      min: d.min,
+      max: d.max,
+      scale: d.log ? "log" : "linear",
+      automatable: false,
+    }
+  );
 }
 
 /** Rounds a dragged value to what its readout can show. */
-function tidy(d: ParamDef<string>, v: number): number {
-  if (d.choices) return v;
-  if (d.unit === "s") return Math.round(v * 100) / 100;
-  if (d.unit === "Hz") return v < 1000 ? Math.round(v) : Math.round(v / 10) * 10;
-  if (d.unit === "dB" || d.unit === "dB span") return Math.round(v * 10) / 10;
-  if (d.unit === "%" || d.unit === "x%") return Math.round(v * 100) / 100;
-  if (d.unit === "travel") return Math.round(v * 1000) / 1000;
-  if (d.unit === "ms") return v < 10 ? Math.round(v * 100) / 100 : Math.round(v);
-  return Math.round(v * 10) / 10;
+function tidy(info: ControlInfo, v: number): number {
+  const to = (step: number) => clamp(Math.round(v / step) * step, info.min, info.max);
+  switch (info.unit) {
+    case "hz":
+      return to(v < 1000 ? 1 : 10);
+    case "seconds":
+    case "percent":
+      return Math.round(v * 100) / 100;
+    case "ms":
+      return v < 10 ? Math.round(v * 100) / 100 : Math.round(v);
+    case "resonance":
+      return Math.round(v * 1000) / 1000;
+    default:
+      return Math.round(v * 10) / 10;
+  }
 }
 
 /** Knob travel in 0..1, so log and linear params drag alike. */
 const TRAVEL = { rate: 1 / 160, min: 0, max: 1, step: 0.05, res: 0.0005, detent: 0 };
 
 export function ParamKnob<K extends string>({
+  device,
   def,
   value,
   reset,
   onValue,
   size = KNOB.lg,
 }: {
+  device: DeviceState;
   def: ParamDef<K>;
   value: number;
   reset: number;
   onValue: (v: number, done: boolean) => void;
   size?: number;
 }) {
-  const ctl: KnobControl = knobControl(norm(def, value), TRAVEL, (n, done) => onValue(tidy(def, denorm(def, n)), done));
+  const info = infoOf(device.kind, def);
+  const steps = def.choices && def.choices.length - 1;
+  const frac = (v: number) => (steps ? choiceAt(def, v) / steps : travelOf(info, v));
+  const at = (n: number) => (steps ? def.choices![Math.round(n * steps)].v : tidy(info, valueOf(info, n)));
+  const text = (v: number) => (steps ? def.choices![choiceAt(def, v)].label : fmtControl(info, v));
+  const auto = useAutomation({ type: "device_param", device: device.id, param: def.key }, value, def.label, (v, el) => {
+    turnKnob(el.querySelector("svg"), frac(v));
+    setText(el.querySelector(".kv"), text(v));
+  });
+  const set = (v: number, done: boolean) => {
+    if (!auto.hold(v)) onValue(v, done);
+  };
+  const ctl = knobControl(() => frac(auto.read()), TRAVEL, (n, done) => set(at(n), done));
   return (
     <KnobField
       label={def.label}
-      value={fmtParam(def, value)}
-      f={norm(def, value)}
+      value={text(value)}
+      f={frac(value)}
       size={size}
       concern={def.concern}
       control={ctl}
-      onReset={() => onValue(reset, true)}
-      hint={`${def.label} ${fmtParam(def, value)} · ${def.hint} · drag up or down (Shift fine) · double-click resets`}
+      onReset={() => set(reset, true)}
+      hint={`${def.label} · ${def.hint} · drag up or down (Shift fine) · double-click resets`}
+      live={auto}
     />
   );
 }
@@ -197,7 +220,7 @@ export function Knobs<P extends DeviceParams>({
   return (
     <div className={`kgrid c${cols}`}>
       {defs.map((d) => (
-        <ParamKnob key={d.key} def={d} value={values[d.key]} reset={resets[d.key]} onValue={(v, done) => set(d.key as keyof P, v as P[keyof P], done)} />
+        <ParamKnob key={d.key} device={device} def={d} value={values[d.key]} reset={resets[d.key]} onValue={(v, done) => set(d.key as keyof P, v as P[keyof P], done)} />
       ))}
     </div>
   );
@@ -219,10 +242,20 @@ export function Toggle<P extends DeviceParams>({
 }) {
   const on = !!(params as unknown as Record<string, boolean>)[name];
   const set = paramSetter(device, params);
+  const auto = useAutomation({ type: "device_param", device: device.id, param: name }, on ? 1 : 0, label, (v, el) => {
+    el.firstElementChild!.classList.toggle("on", !!v);
+  });
+  const flip = () => {
+    const next = !auto.read();
+    if (!auto.hold(next ? 1 : 0)) set(name as keyof P, next as P[keyof P], true);
+  };
   return (
-    <button className={on ? "on" : ""} onClick={() => set(name as keyof P, !on as P[keyof P], true)} data-hint={hint}>
-      {label}
-    </button>
+    <span className="actl" ref={(el) => auto.attach(el)} onContextMenu={auto.onContextMenu}>
+      <button className={on ? "on" : ""} onClick={flip} data-hint={auto.hint(hint)}>
+        {label}
+      </button>
+      {auto.mark}
+    </span>
   );
 }
 
@@ -239,6 +272,7 @@ export function Choice<P extends DeviceParams>({
   device,
   params,
   name,
+  title,
   options,
   cols = 1,
   change,
@@ -246,23 +280,37 @@ export function Choice<P extends DeviceParams>({
   device: DeviceState;
   params: P;
   name: string;
+  /** What the choice is called, in its automation menu. */
+  title: string;
   options: ChoiceOption[];
   cols?: 1 | 2;
   change?: (v: ChoiceOption["v"]) => Partial<P>;
 }) {
   const now = (params as unknown as Record<string, unknown>)[name];
+  // Automation counts a choice by its place in the engine's list.
+  const list = deviceControl(device.kind, name)?.choices ?? options.map((o) => ({ value: o.v, name: o.label }));
+  const place = (v: unknown) => list.findIndex((c) => c.value === v);
+  const auto = useAutomation({ type: "device_param", device: device.id, param: name }, place(now), title, (v, el) => {
+    el.querySelectorAll("button[data-v]").forEach((b, i) => b.classList.toggle("on", place(options[i].v) === v));
+  });
+  const pick = (v: ChoiceOption["v"]) => {
+    if (place(v) === auto.read() || auto.hold(place(v))) return;
+    setDeviceParams(device, { ...params, [name]: v, ...change?.(v) } as P, false);
+  };
   return (
-    <div className={`tgl${cols === 2 ? " c2" : ""}`}>
+    <div className={`tgl actl${cols === 2 ? " c2" : ""}`} ref={(el) => auto.attach(el)} onContextMenu={auto.onContextMenu}>
       {options.map((o) => (
         <button
           key={o.v}
+          data-v={o.v}
           className={o.v === now ? "on" : ""}
-          onClick={() => o.v !== now && setDeviceParams(device, { ...params, [name]: o.v, ...change?.(o.v) } as P, false)}
-          data-hint={o.hint}
+          onClick={() => pick(o.v)}
+          data-hint={auto.hint(o.hint)}
         >
           {o.label}
         </button>
       ))}
+      {auto.mark}
     </div>
   );
 }

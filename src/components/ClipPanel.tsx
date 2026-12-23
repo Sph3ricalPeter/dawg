@@ -4,7 +4,8 @@ import { api, apiMessage, type ClipState, type Command, type EnvPoint, type Fade
 import { clamp, fmtDb, fmtMs, fmtSeconds, fmtTime, MAX_GAIN_DB, MIN_GAIN_DB, srcAt } from "@/lib/format";
 import { knobControl } from "@/lib/knob";
 import { ENV_MAX, trackColor } from "@/lib/timeline";
-import { allClips, useSession } from "@/stores/session-store";
+import { AutoClipPanel } from "./AutoClipPanel";
+import { allClips, shownLanes, useSession } from "@/stores/session-store";
 import { KnobField } from "@/ui/Knob";
 import { MenuItem, MenuSep } from "@/ui/Menu";
 
@@ -68,10 +69,11 @@ export function ClipPanel() {
   useEffect(() => {
     if (!at) return;
     const down = (e: PointerEvent) => {
-      if (!ref.current?.contains(e.target as Node)) close();
+      // A menu opened from the panel is part of it.
+      if (!ref.current?.contains(e.target as Node) && !(e.target as Element).closest?.(".menu.ctx")) close();
     };
     const key = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
+      if (e.key === "Escape" && !document.querySelector(".menu.ctx")) {
         e.stopPropagation();
         close();
       }
@@ -103,7 +105,8 @@ export function ClipPanel() {
   const items = all
     .filter((c) => ids.includes(c.clip.id))
     .map((c) => (draft?.kind === "clip" && draft.clip.id === c.clip.id ? { ...c, clip: draft.clip } : c));
-  if (!items.length) return null;
+  const autos = shownLanes(session, draft).flatMap((lane) => lane.clips.filter((c) => ids.includes(c.id)).map((clip) => ({ lane, clip })));
+  if (!items.length && !autos.length) return null;
   const store = useSession.getState;
   const rate = session.rate;
   const batch = (commands: Command[], label?: string) =>
@@ -158,20 +161,28 @@ export function ClipPanel() {
   );
   const style = pos ?? { left: at.x, top: at.y, visibility: "hidden" as const };
 
-  if (items.length > 1) {
-    const names = [...new Set(items.map((c) => c.track.name || "Track"))];
+  if (!items.length && autos.length === 1) {
+    return (
+      <div className="clippanel" ref={ref} style={style} role="dialog" aria-label="Automation clip settings">
+        <AutoClipPanel key={autos[0].clip.id} {...autos[0]} close={close} />
+      </div>
+    );
+  }
+
+  if (items.length + autos.length > 1) {
+    const names = [...new Set([...items.map((c) => c.track.name || "Track"), ...autos.map((c) => c.clip.name)])];
     return (
       <div className="clippanel" ref={ref} style={style} role="dialog" aria-label="Clip settings">
         <div className="isec">
           <h4>Selection</h4>
-          <div className="idn">{items.length} clips</div>
+          <div className="idn">{items.length + autos.length} clips</div>
           <div className="dim">{names.join(", ")}</div>
-          <div className="irow">{reverse}</div>
+          {items.length > 0 && <div className="irow">{reverse}</div>}
         </div>
-        {presets}
+        {items.length > 0 && presets}
         <div className="isec acts">
           {act("Duplicate", "Ctrl+B", () => void store().duplicateSelected())}
-          {act("Reset gain, fades and envelope", "", reset)}
+          {items.length > 0 && act("Reset gain, fades and envelope", "", reset)}
           {act("Delete", "Del", () => void store().deleteClips(ids))}
         </div>
       </div>

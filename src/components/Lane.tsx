@@ -6,54 +6,23 @@ import { clamp, envelopeAt, fadeShape, fmtDb, fmtMs, MAX_GAIN_DB, fmtPitch, fmtS
 import { ENV_MAX, envY, trackColor } from "@/lib/timeline";
 import { usePeaks } from "@/lib/peak-cache";
 import { onWaveReady, paintWave, type WaveSource } from "@/lib/wave-tiles";
-import { MIN_LEN, allClips, gridOf, snapStep, useSession, type View } from "@/stores/session-store";
-import { gridLines, snapTo } from "@/lib/grid";
+import { MIN_LEN, snapStep, useSession, type View } from "@/stores/session-store";
+import { snapTo } from "@/lib/grid";
+import { CANVAS_STEP, dragClips, EDGE, fitCanvas, shade, SNAP_PX, snapPoints, startMarquee, TITLE_H } from "@/lib/clip-drag";
+import { useLaneSize } from "@/lib/lane-size";
 import { Knob } from "@/ui/Knob";
+import { Grid } from "./Grid";
 import { Playhead } from "./Playhead";
 import { alpha, KNOB } from "@/ui/tokens";
 
-const TITLE_H = 14;
-/** Grab width of the trim zones at each clip edge. */
-const EDGE = 6;
 /** Side of a fade handle's square, px. */
 const FH = 7;
-/** A moved clip snaps to other clips' edges, 0 and the playhead within this
- * many pixels (Alt skips it). */
-const SNAP_PX = 8;
 /** The envelope line takes clicks this many pixels either side of it. */
 const ENV_BAND = 4;
 /** Stretch range, as in `dawg_core::stretch`. */
 const MIN_STRETCH = 0.25;
 const MAX_STRETCH = 4;
 const MAX_PITCH = 24;
-
-/** `hex` scaled towards black by `k` (0 to 1). */
-function shade(hex: string, k: number): string {
-  const n = parseInt(hex.slice(1), 16);
-  const c = (v: number) => Math.round(v * k);
-  return `rgb(${c(n >> 16)},${c((n >> 8) & 255)},${c(n & 255)})`;
-}
-
-/** A clip's canvas grows and shrinks in steps this wide, so a zoom doesn't
- * make the browser allocate it again on every frame. */
-const CANVAS_STEP = 256;
-
-/** `canvas` at `w` by `h` CSS px, cleared, drawing in CSS px; only
- * reallocated when its size changes. */
-function fitCanvas(canvas: HTMLCanvasElement, w: number, h: number) {
-  const dpr = window.devicePixelRatio || 1;
-  const cw = Math.max(1, Math.round(w * dpr));
-  const ch = Math.max(1, Math.round(h * dpr));
-  if (canvas.width !== cw) canvas.width = cw;
-  if (canvas.height !== ch) canvas.height = ch;
-  if (canvas.style.width !== `${w}px`) canvas.style.width = `${w}px`;
-  if (canvas.style.height !== `${h}px`) canvas.style.height = `${h}px`;
-  const x = canvas.getContext("2d");
-  x?.setTransform(1, 0, 0, 1, 0, 0);
-  x?.clearRect(0, 0, cw, ch);
-  x?.setTransform(dpr, 0, 0, dpr, 0, 0);
-  return x;
-}
 
 function setupCanvas(canvas: HTMLCanvasElement, w: number, h: number) {
   const dpr = window.devicePixelRatio || 1;
@@ -160,60 +129,6 @@ function Ghost({ clip, view, width, height }: { clip: ClipState; view: View; wid
   }, [w, height, peaks, f0, view.fpp, shift, k, clip.start, clip.len]);
   if (w <= 0) return null;
   return <canvas ref={ref} className="ghostcv" style={{ left: x0, top: 2 + TITLE_H }} />;
-}
-
-/** Timeline frames worth snapping to: 0, the playhead and the edges of every
- * clip not being moved. */
-function snapPoints(exclude: number[]): number[] {
-  const s = useSession.getState();
-  const out = [0, s.playhead];
-  if (s.session) {
-    for (const { clip } of allClips(s.session)) {
-      if (!exclude.includes(clip.id)) out.push(clip.start, clip.start + clip.len);
-    }
-  }
-  return out;
-}
-
-/** A selection rectangle from a press until release, as in the mockup: it
- * selects every clip it touches. With `add`, on top of the selection there
- * was. A plain click runs `onClick`. */
-function startMarquee(e: React.PointerEvent, add: boolean, onClick: () => void) {
-  const store = useSession.getState();
-  const base = add ? store.selected : [];
-  const x0 = e.clientX;
-  const y0 = e.clientY;
-  let box: HTMLDivElement | null = null;
-  startDrag(e, {
-    move: (_dx, _dy, ev) => {
-      if (!box) {
-        box = document.createElement("div");
-        box.className = "marquee";
-        document.body.appendChild(box);
-      }
-      const l = Math.min(x0, ev.clientX);
-      const t = Math.min(y0, ev.clientY);
-      const r = Math.max(x0, ev.clientX);
-      const b = Math.max(y0, ev.clientY);
-      Object.assign(box.style, { left: `${l}px`, top: `${t}px`, width: `${r - l}px`, height: `${b - t}px` });
-      const hit: number[] = [];
-      document.querySelectorAll<HTMLElement>(".clip[data-clip]").forEach((el) => {
-        const c = el.getBoundingClientRect();
-        if (c.left < r && c.right > l && c.top < b && c.bottom > t) hit.push(Number(el.dataset.clip));
-      });
-      useSession.getState().setSelected([...new Set([...base, ...hit])]);
-    },
-    end: (moved) => {
-      box?.remove();
-      if (!moved) onClick();
-    },
-  });
-}
-
-/** The track a pointer is over, by the lane under it. */
-function trackAt(x: number, y: number): number | null {
-  const el = document.elementFromPoint(x, y)?.closest<HTMLElement>("[data-track]");
-  return el ? Number(el.dataset.track) : null;
 }
 
 interface ClipProps {
@@ -325,10 +240,11 @@ export function ClipView({ clip, track, color, height, view, width, selected, to
     if (e.shiftKey && !ctrl) {
       // Shift+drag slips the audio inside the clip: same place and length,
       // other frames of the source (the envelope rides with the audio).
-      store().select(c0.id);
+      // Shift+click adds the clip to the selection, or takes it out.
       const maxOffset = Math.max(0, sourceFrames - Math.ceil(c0.len / c0.stretch));
       startDrag(e, {
         move: (dx) => {
+          if (!store().selected.includes(c0.id) || store().selected.length > 1) store().select(c0.id);
           const offset = Math.round(clamp(c0.offset - (dx * view.fpp) / c0.stretch, 0, maxOffset));
           store().drag(
             { type: "trim_clip", clip: c0.id, start: c0.start, offset, len: c0.len },
@@ -337,6 +253,7 @@ export function ClipView({ clip, track, color, height, view, width, selected, to
         },
         end: (moved) => {
           if (moved) void store().commit();
+          else store().select(c0.id, true);
         },
       });
       return;
@@ -347,60 +264,7 @@ export function ClipView({ clip, track, color, height, view, width, selected, to
       startMarquee(e, true, () => store().select(c0.id, true));
       return;
     }
-    if (!selected) store().select(c0.id);
-    // The selection moves together, the dragged clip leading.
-    const st = store();
-    const tracks = st.session!.tracks.filter((t) => t.lane);
-    const ids = st.selected.includes(c0.id) ? st.selected : [c0.id];
-    const moving = tracks.flatMap((t, ti) => t.clips.filter((c) => ids.includes(c.id)).map((c) => ({ c, ti })));
-    const myTi = tracks.findIndex((t) => t.id === track.id);
-    const minStart = Math.min(...moving.map((m) => m.c.start));
-    const minTi = Math.min(...moving.map((m) => m.ti));
-    const maxTi = Math.max(...moving.map((m) => m.ti));
-    const snaps = snapPoints(ids);
-    let target = track.id;
-    startDrag(e, {
-      move: (dx, _dy, ev) => {
-        let d = Math.round(dx * view.fpp);
-        if (!ev.altKey) {
-          // Snap the dragged clip's edges to other clips, 0 and the playhead.
-          const tol = SNAP_PX * view.fpp;
-          let best = tol;
-          let snapped = d;
-          const s0 = c0.start + d;
-          for (const p of snaps) {
-            for (const [dist, nd] of [
-              [Math.abs(p - s0), p - c0.start],
-              [Math.abs(p - (s0 + c0.len)), p - c0.len - c0.start],
-            ]) {
-              if (dist < best) {
-                best = dist;
-                snapped = nd;
-              }
-            }
-          }
-          // Away from those, the clip's start lands on the grid.
-          const step = snapStep();
-          if (best === tol && step) snapped = snapTo(s0, step) - c0.start;
-          d = snapped;
-        }
-        d = Math.max(d, -minStart);
-        target = trackAt(ev.clientX, ev.clientY) ?? target;
-        const dt = clamp(tracks.findIndex((t) => t.id === target) - myTi, -minTi, tracks.length - 1 - maxTi);
-        const items = moving.map(({ c, ti }) => ({ track: tracks[ti + dt].id, clip: { ...c, start: c.start + d } }));
-        store().drag(
-          {
-            type: "batch",
-            commands: items.map((it) => ({ type: "move_clip" as const, clip: it.clip.id, track: it.track, start: it.clip.start })),
-          },
-          { kind: "clips", items },
-        );
-      },
-      end: (moved) => {
-        if (moved) void store().commit();
-        else store().select(c0.id);
-      },
-    });
+    dragClips(e, { id: c0.id, start: c0.start, len: c0.len, track: track.id });
   };
 
   /** The cursor names what a press would do, as in the mockup. */
@@ -542,7 +406,7 @@ export function ClipView({ clip, track, color, height, view, width, selected, to
         e.preventDefault();
         store().openClipPanel(clip.id, e.clientX, e.clientY);
       }}
-      data-hint="Drag to move (the selection moves together, onto other tracks too; snaps to clip edges, 0 and the playhead, Alt skips) · Ctrl+click adds to the selection · click the line to add an envelope point · right-click for the clip menu (Delete is there, or press Del) · Shift+drag slips the audio inside the clip · Ctrl+B duplicates"
+      data-hint="Drag to move (the selection moves together, onto other tracks too; snaps to clip edges, 0 and the playhead, Alt skips) · Ctrl+click or Shift+click adds to the selection · click the line to add an envelope point · right-click for the clip menu (Delete is there, or press Del) · Shift+drag slips the audio inside the clip · Ctrl+B duplicates"
     >
       <div
         className="ct"
@@ -724,24 +588,6 @@ export function GainReadout({ clip, track, className }: { clip: ClipState; track
   );
 }
 
-/** The lane's vertical grid behind the clips: the ruler's ticks, stronger
- * on bars (or on the labelled seconds in time mode). */
-function Grid({ view, width }: { view: View; width: number }) {
-  const rate = useSession((s) => s.session?.rate ?? 0);
-  const bpm = useSession((s) => s.session?.bpm ?? 120);
-  const units = useSession((s) => gridOf(s).units);
-  if (!rate || width <= 0) return null;
-  const { strong, weak } = gridLines(units, rate, bpm, view.start, view.fpp, width);
-  // Half-pixel x keeps each 1 px line crisp.
-  const d = (xs: number[]) => xs.map((x) => `M${Math.round(x) + 0.5} 0V1`).join("");
-  return (
-    <svg className="lgrid" width={width} height="100%" viewBox={`0 0 ${width} 1`} preserveAspectRatio="none">
-      <path d={d(weak)} className="beat" />
-      <path d={d(strong)} className="bar" />
-    </svg>
-  );
-}
-
 /** One track's lane: its clips, the range and the playhead. */
 export function Lane({ track, index }: { track: TrackState; index: number }) {
   const view = useSession((s) => s.view);
@@ -750,18 +596,7 @@ export function Lane({ track, index }: { track: TrackState; index: number }) {
   const selected = useSession((s) => s.selected);
   const draft = useSession((s) => s.draft);
   const ref = useRef<HTMLDivElement>(null);
-  const [height, setHeight] = useState(96);
-
-  useLayoutEffect(() => {
-    const el = ref.current;
-    if (!el) return;
-    const ro = new ResizeObserver(() => {
-      useSession.getState().setWidth(el.clientWidth);
-      setHeight(el.clientHeight);
-    });
-    ro.observe(el);
-    return () => ro.disconnect();
-  }, []);
+  const height = useLaneSize(ref);
 
   const toFrame = (clientX: number) => {
     const r = ref.current!.getBoundingClientRect();
