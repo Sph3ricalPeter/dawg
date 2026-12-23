@@ -3782,7 +3782,7 @@ body.sizing-v * {
 .strips.reorder .sname {
   cursor: grabbing;
 }
-/* Drag-to-reorder (lib/reorder.ts): the others slide aside, cables wait. */
+/* Drag-to-reorder (lib/reorder.ts): the others slide aside. */
 .reorder > .ritem {
   transition: transform 0.14s ease-out;
 }
@@ -3797,9 +3797,6 @@ body.sizing-v * {
 }
 .mxs.lifted {
   border-color: var(--line-active);
-}
-.strips.reorder .cables {
-  opacity: 0;
 }
 .sname {
   height: 20px;

@@ -269,6 +269,7 @@ export function MixerPanel() {
   const [cables, setCables] = useState<Cable[]>([]);
   const [ghost, setGhost] = useState<string | null>(null);
   const [size, setSize] = useState({ w: 0, h: 0 });
+  const [moved, setMoved] = useState(0);
   const body = useRef<HTMLDivElement>(null);
   const inner = useRef<HTMLDivElement>(null);
   const canvas = useRef<HTMLCanvasElement>(null);
@@ -277,6 +278,10 @@ export function MixerPanel() {
   const reordering = useRef(false);
   // Starts the meter loop if it's idle, so it redraws while strips move.
   const kickMeters = useRef<() => void>(() => {});
+  // The cables' measure for the current routing, and their SVG, which the
+  // frame loop redraws while a strip is dragged.
+  const cableFn = useRef<() => Cable[]>(() => []);
+  const cableSvg = useRef<SVGSVGElement>(null);
 
   const s: SessionState | null = session ? { ...session, tracks, masterChain } : null;
   const chans: Chan[] = s
@@ -313,21 +318,26 @@ export function MixerPanel() {
     return () => ro.disconnect();
   }, []);
 
-  // Cables: measured from the route rows whenever routing or layout moves.
+  // Once a dropped strip's new order renders, the strips sit where the
+  // transforms put them: drop the transforms without animating,
+  // before the cables below measure the strips.
+  const order = tracks.map((t) => t.id).join(",");
+  useLayoutEffect(() => settleDropped(inner.current), [order]);
+
+  // Cables: measured from the route rows whenever routing or layout moves,
+  // and again once a strip drag ends (`moved` counts those).
   const routing = s
     ? JSON.stringify([
         tracks.map((t) => [t.id, t.sends.map((x) => x.to), t.chain.map((d) => d.sidechain ?? 0)]),
         masterChain.length,
         sel,
         size,
+        moved,
       ])
     : "";
-  useLayoutEffect(() => {
-    const el = inner.current;
-    if (!el || !s) {
-      setCables([]);
-      return;
-    }
+  /** Every send and sidechain cable, from where the strips are now drawn
+   * (mid-drag too, since that measures through their transforms). */
+  function measureCables(el: HTMLElement): Cable[] {
     const box = el.getBoundingClientRect();
     const h = el.scrollHeight;
     const at = (id: number): [number, number] | null => {
@@ -344,7 +354,18 @@ export function MixerPanel() {
     for (const c of chans) for (const d of c.chain) if (d.sidechain != null) line(d.sidechain, c.id, d.sidechain === sel);
     // Selected cables draw last, over the grey ones.
     out.sort((a, b) => Number(a.on) - Number(b.on));
-    setCables(out);
+    return out;
+  }
+
+  useLayoutEffect(() => {
+    const el = inner.current;
+    if (!el || !s) {
+      cableFn.current = () => [];
+      setCables([]);
+      return;
+    }
+    cableFn.current = () => measureCables(el);
+    setCables(measureCables(el));
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [routing]);
 
@@ -371,7 +392,11 @@ export function MixerPanel() {
     measure();
     const segs = meterSegments(MIXER_LAW);
     const draw = () => {
-      if (reordering.current) measure();
+      if (reordering.current) {
+        measure();
+        const paths = cableSvg.current?.querySelectorAll("path:not(.ghost)");
+        cableFn.current().forEach((k, i) => paths?.[i]?.setAttribute("d", k.d));
+      }
       x.setTransform(dpr, 0, 0, dpr, 0, 0);
       x.clearRect(0, 0, size.w, size.h);
       for (const [i, mx, my, mw, mh] of rects) {
@@ -423,10 +448,6 @@ export function MixerPanel() {
     // Re-measured whenever the strips change.
   }, [playing, size, routing, tracks.length]);
 
-  // Once a dropped strip's new order renders, the strips sit where the
-  // transforms put them: drop the transforms without animating.
-  const order = tracks.map((t) => t.id).join(",");
-  useLayoutEffect(() => settleDropped(inner.current), [order]);
 
   if (!s) return null;
 
@@ -459,7 +480,10 @@ export function MixerPanel() {
         kickMeters.current();
       },
       onDrop: (to) => store().apply({ type: "move_track", track: id, index: to }),
-      onEnd: () => (reordering.current = false),
+      onEnd: () => {
+        reordering.current = false;
+        setMoved((n) => n + 1);
+      },
     });
   };
 
@@ -530,7 +554,7 @@ export function MixerPanel() {
           <button className="addstrip" onClick={addChannel} data-hint="Add a mixer-only channel (a bus or a return): it gets no timeline lane">
             +
           </button>
-          <svg className="cables" width="100%" height="100%">
+          <svg className="cables" ref={cableSvg} width="100%" height="100%">
             {cables.map((c, i) => (
               <path key={i} d={c.d} className={c.on ? "on" : ""} />
             ))}
