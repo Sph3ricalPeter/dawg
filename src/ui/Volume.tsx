@@ -2,6 +2,7 @@ import { type ReactNode, useState } from "react";
 import { clamp, fmtDb, MIN_GAIN_DB } from "@/lib/format";
 import { knobControl, parseDb, volKnobFrac } from "@/lib/knob";
 import { Knob } from "./Knob";
+import type { Live } from "./live";
 
 /** The volume knob's travel; the bottom of it is off (−∞). */
 export const VOL_MIN = -48;
@@ -32,7 +33,8 @@ export function TypeIn({ value, onDone }: { value: string; onDone: (text: string
  * the value with "dB", with a level meter before or after it. Drag or wheel
  * anywhere on it (Shift fine, Ctrl 1 dB steps), double-click the knob for
  * 0 dB, double-click the number to type. `onDrag` gets each value and
- * `done` on release; `onSet` is a one-off change (reset, typed value). */
+ * `done` on release; `onSet` is a one-off change (reset, typed value).
+ * `live` is for a level that can be automated, as `KnobField`'s. */
 export function Volume({
   db,
   onDrag,
@@ -41,6 +43,7 @@ export function Volume({
   before,
   after,
   className = "",
+  live,
 }: {
   db: number;
   onDrag: (db: number, done: boolean) => void;
@@ -49,17 +52,25 @@ export function Volume({
   before?: ReactNode;
   after?: ReactNode;
   className?: string;
+  live?: Live;
 }) {
-  const [typing, setTyping] = useState(false);
-  const { ref, onPointerDown } = knobControl(db <= MIN_GAIN_DB ? VOL_MIN : db, DRAG, (v, done) =>
+  // The level it had when typing began, while a value is being typed.
+  const [typedFrom, setTyping] = useState<number | null>(null);
+  // While automated, the level its curve has it at.
+  const now = () => (live ? live.read() : db);
+  const { ref, onPointerDown } = knobControl(() => Math.max(VOL_MIN, now()), DRAG, (v, done) =>
     onDrag(v <= VOL_MIN ? MIN_GAIN_DB : v, done),
   );
   const onText = (e: React.SyntheticEvent) => !!(e.target as HTMLElement).closest(".vv, .ktype");
   return (
     <div
       className={`vol ${className}`}
-      data-hint={`${hint} · drag up/down (Shift fine, Ctrl 1 dB steps) · double-click the number to type, the knob to reset`}
-      ref={ref}
+      data-hint={(live ? live.hint : (t: string) => t)(`${hint} · drag up/down (Shift fine, Ctrl 1 dB steps) · double-click the number to type, the knob to reset`)}
+      ref={(el) => {
+        ref(el);
+        live?.attach(el);
+      }}
+      onContextMenu={live?.onContextMenu}
       onPointerDown={(e) => {
         if (!onText(e)) onPointerDown(e);
       }}
@@ -68,12 +79,15 @@ export function Volume({
       }}
     >
       {before}
-      <Knob f={volKnobFrac(db)} />
-      {typing ? (
+      <span className="vk">
+        <Knob f={volKnobFrac(db)} />
+        {live?.mark}
+      </span>
+      {typedFrom !== null ? (
         <TypeIn
-          value={fmtDb(db, false).replace("dB", "")}
+          value={fmtDb(typedFrom, false).replace("dB", "")}
           onDone={(t) => {
-            setTyping(false);
+            setTyping(null);
             if (t === null) return;
             const v = parseDb(t);
             if (v === -Infinity) onSet(MIN_GAIN_DB);
@@ -81,7 +95,7 @@ export function Volume({
           }}
         />
       ) : (
-        <span className="vv" onDoubleClick={() => setTyping(true)}>
+        <span className="vv" onDoubleClick={() => setTyping(now())}>
           {fmtDb(db, false)}
         </span>
       )}

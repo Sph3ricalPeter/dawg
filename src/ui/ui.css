@@ -4,6 +4,7 @@
 /* ------------------------------------------------------------------ */
 /* KnobField: a knob with its value and name (ui/Knob.tsx).             */
 .kf {
+  position: relative;
   display: flex;
   border-radius: var(--r-md);
   cursor: ns-resize;
@@ -55,6 +56,56 @@
   font-family: var(--mono);
   font-size: var(--fs-md);
   font-weight: var(--nw);
+}
+
+/* ------------------------------------------------------------------ */
+/* AutoMark (ui/AutoMark.tsx): a dot at the corner of an automated       */
+/* control, hollow while it's held by hand. Its control is positioned.   */
+.amark {
+  position: absolute;
+  top: 0;
+  right: 0;
+  z-index: 1;
+  width: 13px;
+  height: 13px;
+  padding: 0;
+  border: 0;
+  background: none;
+  cursor: pointer;
+  display: grid;
+  place-items: center;
+}
+.amark::before {
+  content: "";
+  box-sizing: border-box;
+  width: 6px;
+  height: 6px;
+  border-radius: var(--r-round);
+  background: var(--auto);
+  border: 1.3px solid var(--auto);
+}
+/* A control no bigger than the mark keeps its middle free. */
+.pw + .amark {
+  top: -7px;
+  right: -8px;
+  width: 11px;
+  height: 11px;
+}
+/* Volume's sits on its knob, not on the number beside it. */
+.vol .vk {
+  position: relative;
+  flex: none;
+}
+.vol .vk .amark {
+  top: -4px;
+  right: -5px;
+}
+.amark:hover::before {
+  box-shadow: 0 0 0 2px var(--line-active);
+}
+.amark.held::before {
+  background: var(--bg-0);
+  border-color: color-mix(in srgb, var(--auto) 70%, var(--text-faint));
 }
 
 /* ------------------------------------------------------------------ */
@@ -116,9 +167,15 @@
 }
 .menu.ctx {
   position: fixed;
-  z-index: 30;
+  /* Over the clip settings, which can open one. */
+  z-index: 59;
   min-width: 190px;
   max-width: 280px;
+}
+/* A long list (a picker) scrolls inside the window. */
+.menu.ctx.tall {
+  max-height: min(420px, calc(100vh - 8px));
+  overflow-y: auto;
 }
 .menu.ctx .menu-title {
   overflow: hidden;
@@ -146,6 +203,23 @@
 }
 .menu-note.warn {
   color: var(--danger);
+}
+
+/* The tip beside a point being dragged (ui/drag-tip.ts). */
+.dragtip {
+  position: fixed;
+  z-index: 60;
+  left: 0;
+  top: 0;
+  padding: var(--sp-1) var(--sp-3);
+  background: var(--bg-3);
+  border: 1px solid var(--line-pop);
+  border-radius: var(--r-md);
+  box-shadow: var(--shadow-sm);
+  font-size: var(--fs-sm);
+  font-weight: var(--nw2);
+  white-space: nowrap;
+  pointer-events: none;
 }
 
 /* ------------------------------------------------------------------ */

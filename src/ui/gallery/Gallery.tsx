@@ -5,6 +5,8 @@ import { clamp, fmtDb, MIN_GAIN_DB } from "@/lib/format";
 import { knobControl } from "@/lib/knob";
 import { Button, CloseButton, PowerButton, ToolButton } from "../Button";
 import { Dialog } from "../Dialog";
+import { AutoMark } from "../AutoMark";
+import { hideDragTip, showDragTip } from "../drag-tip";
 import type { IconName } from "../Icon";
 import { Knob, KnobField } from "../Knob";
 import { Menu, MenuItem, MenuLabel, MenuNote, MenuSep } from "../Menu";
@@ -33,9 +35,10 @@ const COLOUR_GROUPS: [string, RegExp][] = [
   ["Timeline", /^--(grid|range|playhead)/],
   ["Knobs", /^--(knob|k-)/],
   ["Meters", /^--meter/],
+  ["Curves", /^--(auto|env)/],
   ["AI", /^--ai/],
 ];
-const ICONS: IconName[] = ["browser", "play", "stop", "loop", "mixer", "history", "undo", "redo", "export", "connect", "source", "no-loop", "close", "minimize", "maximize", "win-close"];
+const ICONS: IconName[] = ["browser", "play", "stop", "loop", "mixer", "history", "undo", "redo", "export", "connect", "source", "no-loop", "to-auto", "close", "minimize", "maximize", "win-close"];
 
 /** A fake stereo signal for the meters: two slow, offset swells. */
 function useSignal() {
@@ -125,6 +128,7 @@ export function Gallery() {
   const [env, setEnv] = useState(true);
   const [on, setOn] = useState(true);
   const [dialog, setDialog] = useState(false);
+  const [held, setHeld] = useState(false);
   const sizes = TOKENS.filter((t) => t.name.startsWith("--fs-"));
   const radii = TOKENS.filter((t) => t.name.startsWith("--r-"));
   const gaps = TOKENS.filter((t) => t.name.startsWith("--sp-"));
@@ -243,6 +247,22 @@ export function Gallery() {
             onReset={() => setPan(0)}
             hint="Pan"
           />
+        </div>
+      </Section>
+
+      <Section title="Automation" note="AutoMark sits at an automated control's corner: a dot, hollow while the control is held by hand. A drag's readout is showDragTip: one box, beside the pointer.">
+        <div className="row panel">
+          <div style={{ position: "relative" }}>
+            <Knob f={time} color="var(--k-time)" size={KNOB.lg} />
+            <AutoMark held={held} name="Cutoff" onClick={() => setHeld(!held)} />
+          </div>
+          <div style={{ position: "relative" }}>
+            <Knob f={time} color="var(--k-time)" size={KNOB.lg} />
+            <AutoMark held name="Cutoff" onClick={() => {}} />
+          </div>
+          <div onPointerMove={(e) => showDragTip(e.clientX, e.clientY, "2.1.1 · 1.20 kHz")} onPointerLeave={hideDragTip}>
+            <Button>Move over for the readout</Button>
+          </div>
         </div>
       </Section>
 

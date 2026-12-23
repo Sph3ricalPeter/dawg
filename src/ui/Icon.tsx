@@ -50,6 +50,16 @@ const ICONS = {
   undo: fill(UNDO),
   redo: fill(UNDO, { style: { transform: "scaleX(-1)" } }),
   export: stroke(<path d="M8 10V2.5M5 5.2 8 2.3l3 2.9M2.5 9.5v3.5h11V9.5" />, 1.5, { strokeLinecap: "round", strokeLinejoin: "round" }),
+  /* A curve with its points, and the arrow back to it. */
+  "to-auto": stroke(
+    <>
+      <path d="M2 12.5C6 12.5 6.5 4 12 4" />
+      <path d="M9.5 1.5 12 4 9.5 6.5" />
+      <circle cx="2.8" cy="12.4" r="1.3" fill="currentColor" stroke="none" />
+    </>,
+    1.4,
+    { strokeLinecap: "round", strokeLinejoin: "round" },
+  ),
   minimize: win("M0 5h10"),
   maximize: win("M.5.5h9v9h-9z"),
   "win-close": win("M0 0l10 10M10 0 0 10"),

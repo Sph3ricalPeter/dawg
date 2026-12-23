@@ -51,7 +51,7 @@ const NOTCH = 100;
 const WHEEL_IDLE_MS = 400;
 
 interface WheelKnob {
-  v0: number;
+  v0: () => number;
   k: KnobDrag;
   onValue: (v: number, done: boolean) => void;
 }
@@ -82,7 +82,7 @@ function onWheel(e: WheelEvent) {
   e.preventDefault();
   e.stopPropagation();
   if (gesture && gesture.el !== el) endGesture();
-  if (!gesture) gesture = { el, v: w.v0, acc: 0, timer: 0 };
+  if (!gesture) gesture = { el, v: w.v0(), acc: 0, timer: 0 };
   const g = gesture;
   window.clearTimeout(g.timer);
   g.timer = window.setTimeout(endGesture, WHEEL_IDLE_MS);
@@ -114,12 +114,14 @@ let wheelListening = false;
 /** A knob's handlers: drag (see `dragKnob`) and the mouse wheel while the
  * pointer is over it (a notch is one Ctrl step, Shift a tenth of one; one
  * gesture is one undo step). Spread `ref` and `onPointerDown` on the
- * knob's element. */
-export function knobControl(v0: number, k: KnobDrag, onValue: (v: number, done: boolean) => void) {
+ * knob's element. `v0` may be a function, for a value that moves between
+ * renders (an automated knob's). */
+export function knobControl(v0: number | (() => number), k: KnobDrag, onValue: (v: number, done: boolean) => void) {
+  const from = typeof v0 === "function" ? v0 : () => v0;
   return {
     onPointerDown: (e: React.PointerEvent) => {
       endGesture();
-      dragKnob(e, v0, k, onValue);
+      dragKnob(e, from(), k, onValue);
     },
     ref: (el: Element | null) => {
       if (!el) return;
@@ -132,7 +134,7 @@ export function knobControl(v0: number, k: KnobDrag, onValue: (v: number, done: 
           passive: false,
         });
       }
-      wheelKnobs.set(el, { v0, k, onValue });
+      wheelKnobs.set(el, { v0: from, k, onValue });
     },
   };
 }

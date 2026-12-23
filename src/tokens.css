@@ -54,6 +54,11 @@
   --knob-track: #333333;
   --knob-ink: #04141a;
 
+  /* Automation: the mark on an automated control. The curve is drawn in the
+     envelopes' own light line, on the clip's dark body. */
+  --auto: #f07ac0;
+  --env: #eef0f4;
+
   /* State. */
   --ok: #3fd46a;
   --warn: #ffd23f;
