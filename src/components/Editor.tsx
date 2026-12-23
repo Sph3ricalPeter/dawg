@@ -8,7 +8,7 @@ import { gridOf, scrollSpan, snapStep, timelineLimit, useSession, useTracks } fr
 import { COLORS, rulerStep, trackColor, useWheel } from "@/lib/timeline";
 import { ease } from "@/lib/smooth-view";
 import { touched, tracksScroll } from "@/lib/view-memory";
-import { BEATS_PER_BAR, barStep, beatFrames, snapTo } from "@/lib/grid";
+import { BEATS_PER_BAR, barStep, beatFrames, snapFrames, snapTo } from "@/lib/grid";
 import { Knob } from "@/ui/Knob";
 import { MenuItem, MenuSep, PopMenu } from "@/ui/Menu";
 import { LevelMeter } from "@/ui/Meter";
@@ -99,13 +99,26 @@ function Ruler() {
   // As in the mockup: a plain drag scrubs the playhead, Ctrl+drag makes the
   // range (loop, crop, export), and a click places the playhead and clears
   // the range.
+  // The range snaps even with snap off: to the snap setting when it's on,
+  // else to the ruler's small ticks at this zoom (Line). Alt steps by 1 ms,
+  // the finest the time readout shows.
+  const rangeSnapped = (clientX: number, alt: boolean, follow = false) => {
+    const f = toFrame(clientX, follow);
+    const st = useSession.getState();
+    const s = st.session;
+    if (!s) return f;
+    if (alt) return clamp(snapTo(f, s.rate / 1000), 0, timelineLimit(s));
+    const g = gridOf(st);
+    const step = snapFrames(g.snap === "off" ? "line" : g.snap, g.units, s.rate, s.bpm, st.view.fpp);
+    return clamp(snapTo(f, step), 0, timelineLimit(s));
+  };
   const onDown = (e: React.PointerEvent) => {
-    const a = snapped(e.clientX, e.altKey);
     const store = useSession.getState();
     if (e.ctrlKey || e.metaKey) {
+      const a = rangeSnapped(e.clientX, e.altKey);
       startDrag(e, {
         move: (_dx, _dy, ev) => {
-          const b = snapped(ev.clientX, ev.altKey, true);
+          const b = rangeSnapped(ev.clientX, ev.altKey, true);
           // Snapped to the same tick, there's no range yet.
           store.setRange(a === b ? null : { a: Math.min(a, b), b: Math.max(a, b) });
         },
@@ -117,6 +130,7 @@ function Ruler() {
       return;
     }
     if (e.button !== 0) return;
+    const a = snapped(e.clientX, e.altKey);
     store.scrub(a);
     let at = a;
     startDrag(e, {
@@ -147,7 +161,7 @@ function Ruler() {
       ref={ref}
       onPointerDown={onDown}
       onDoubleClick={onDouble}
-      data-hint="Click or drag to move the playhead · Ctrl+drag sets the range (loop, crop, export) · both snap to the grid, hold Alt for smooth · double-click ranges over every clip"
+      data-hint="Click or drag to move the playhead · Ctrl+drag sets the range (loop, crop, export), snapped to the grid even with snap off · hold Alt for smooth playhead or 1 ms range steps · double-click ranges over every clip"
     >
       {ticks}
       {range && (
