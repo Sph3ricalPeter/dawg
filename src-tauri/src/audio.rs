@@ -8,7 +8,7 @@ use std::thread;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, SampleFormat, SizedSample};
 use dawg_core::player::{player, Player, PlayerHandle, PlayerMsg, Spectrum};
-use dawg_core::Project;
+use dawg_core::{Project, Target};
 
 /// Frames converted per pass for devices that don't take `f32`.
 const CONVERT_FRAMES: usize = 1024;
@@ -24,6 +24,8 @@ struct Output {
 pub struct Audio {
     output: Option<Output>,
     project: Option<Arc<Project>>,
+    /// Automated controls held by hand, and where on their travel.
+    overrides: Vec<(Target, f64)>,
     /// The player holds a browser preview, not the session.
     previewing: bool,
 }
@@ -38,6 +40,27 @@ impl Audio {
         }
         if let Some(out) = &mut self.output {
             out.handle.send(PlayerMsg::Project(project));
+        }
+    }
+
+    /// The automated controls held by hand from now on; the rest follow
+    /// their curves. A preview has no automation, so they don't touch it.
+    pub fn set_overrides(&mut self, overrides: Vec<(Target, f64)>) {
+        if overrides == self.overrides {
+            return;
+        }
+        let old = std::mem::replace(&mut self.overrides, overrides);
+        if let Some(out) = &mut self.output {
+            for &(target, _) in &old {
+                if !self.overrides.iter().any(|o| o.0 == target) {
+                    out.handle.send(PlayerMsg::Release(Some(target)));
+                }
+            }
+            for &(target, travel) in &self.overrides {
+                if !old.contains(&(target, travel)) {
+                    out.handle.send(PlayerMsg::Override { target, travel });
+                }
+            }
         }
     }
 
@@ -74,7 +97,12 @@ impl Audio {
             .is_none_or(|o| o.dead.load(std::sync::atomic::Ordering::Relaxed));
         if dead {
             self.output = None;
-            self.output = Some(open(project)?);
+            let mut out = open(project)?;
+            // A new player holds nothing yet.
+            for &(target, travel) in &self.overrides {
+                out.handle.send(PlayerMsg::Override { target, travel });
+            }
+            self.output = Some(out);
             self.previewing = false;
         }
         Ok(self.output.as_mut().expect("output just opened"))

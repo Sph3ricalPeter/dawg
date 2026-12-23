@@ -27,6 +27,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::command::{CommandError, MAX_SEND_DB, MAX_TRACK_DB, MIN_CLIP, MIN_GAIN_DB};
 use crate::device::{Device, DeviceKind, DeviceParams, FieldInfo};
+use crate::follow::MAX_OVERRIDES;
 use crate::fx::{Scale, Unit};
 use crate::history::device_names;
 use crate::model::{Project, Track, MASTER, MAX_TAIL_SECONDS};
@@ -449,6 +450,68 @@ pub fn control_table() -> ControlTable {
         pan: PAN.into(),
         send: SEND.into(),
         power: POWER.into(),
+    }
+}
+
+/// An automated control turned by hand: its curve does nothing until it is
+/// given back.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Override {
+    pub target: Target,
+    /// In the control's real units, dB for a level; 0 or 1 for a switch, the
+    /// place in the list for a choice.
+    pub value: f32,
+}
+
+/// The controls held by hand in an open session. Part of how it is being
+/// listened to, not of the project: never saved, undone or exported.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Overrides(Vec<Override>);
+
+impl Overrides {
+    pub fn list(&self) -> &[Override] {
+        &self.0
+    }
+
+    /// Holds a control at `value`. One that nothing automates is left
+    /// alone: it plays its own value anyway.
+    pub fn set(&mut self, p: &Project, target: Target, value: f32) -> Result<(), CommandError> {
+        let info = p.control(target)?;
+        if !value.is_finite() {
+            return err("a value must be a number");
+        }
+        let value = value.clamp(info.min, info.max);
+        if p.automation_of(target).next().is_none() {
+            return Ok(());
+        }
+        let at = self.0.iter().position(|o| o.target == target);
+        match at {
+            Some(i) => self.0[i].value = value,
+            None if self.0.len() == MAX_OVERRIDES => {
+                return err(format!(
+                    "{MAX_OVERRIDES} controls are held already: give some back to automation"
+                ));
+            }
+            None => self.0.push(Override { target, value }),
+        }
+        Ok(())
+    }
+
+    /// Gives a control, or every one, back to its curve.
+    pub fn release(&mut self, target: Option<Target>) {
+        self.0.retain(|o| target.is_some_and(|t| t != o.target));
+    }
+
+    /// Lets go of the controls that `p` doesn't automate any more.
+    pub fn prune(&mut self, p: &Project) {
+        self.0
+            .retain(|o| p.automation_of(o.target).next().is_some());
+    }
+
+    /// Each control and how far along its travel it is held, for the player.
+    pub fn travels(&self, p: &Project) -> Vec<(Target, f64)> {
+        let travel = |o: &Override| Some((o.target, p.control(o.target).ok()?.travel(o.value)));
+        self.0.iter().filter_map(travel).collect()
     }
 }
 
@@ -1850,5 +1913,46 @@ mod tests {
             points: vec![],
         };
         assert_eq!(set.label_in(&p), "Automation: Reverb Mix");
+    }
+
+    #[test]
+    fn overrides_go_with_the_automation() {
+        let mut p = Project::with_tracks(
+            48_000,
+            vec![Track {
+                id: 1,
+                ..Track::default()
+            }],
+        );
+        p.next_id = 100;
+        let (volume, pan) = (Target::Volume { channel: 1 }, Target::Pan { channel: 1 });
+        let mut held = Overrides::default();
+        // Nothing automates it: nothing to override.
+        held.set(&p, volume, -6.0).unwrap();
+        assert!(held.list().is_empty());
+        assert!(held.set(&p, Target::Volume { channel: 9 }, 0.0).is_err());
+        for target in [volume, pan] {
+            let add = Command::AddAutomation {
+                target,
+                start: 0,
+                length: 1000,
+                lane: None,
+                points: None,
+            };
+            p = add.apply(&p).unwrap();
+        }
+        held.set(&p, volume, -6.0).unwrap();
+        held.set(&p, volume, 40.0).unwrap();
+        held.set(&p, pan, 0.0).unwrap();
+        assert_eq!(held.list().len(), 2);
+        assert_eq!(held.list()[0].value, 12.0);
+        assert_eq!(held.travels(&p), [(volume, 1.0), (pan, 0.5)]);
+        assert!(held.set(&p, pan, f32::NAN).is_err());
+        held.release(Some(pan));
+        assert_eq!(held.list().len(), 1);
+        let clip = p.automation_of(volume).next().unwrap().id;
+        p = Command::DeleteAutomation { clip }.apply(&p).unwrap();
+        held.prune(&p);
+        assert!(held.list().is_empty());
     }
 }

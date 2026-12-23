@@ -202,6 +202,109 @@ export interface SourceState {
   missing: boolean;
 }
 
+/** Mirrors `dawg_core::AutoShape`: how a curve goes from a point to the
+ * next. */
+export type AutoShape = "curve" | "s" | "hold" | "stairs";
+
+/** Mirrors `dawg_core::AutoPoint`, a point and the segment after it. */
+export interface AutoPoint {
+  /** Frames from the start of the curve (the clip starts `offset` into it). */
+  at: number;
+  /** The control's travel, 0 to 1; `ControlInfo` maps it to real units. */
+  value: number;
+  /** -1 to 1, 0 is straight. */
+  tension: number;
+  shape: AutoShape;
+  /** Stairs only, 2 to 32. */
+  steps: number;
+}
+
+/** A point as a command takes it. */
+export type NewAutoPoint = Pick<AutoPoint, "at" | "value"> & Partial<AutoPoint>;
+
+/** Mirrors `dawg_core::Target`: the control an automation clip drives.
+ * Channel 0 is the master. */
+export type Target =
+  | { type: "device_param"; device: number; param: string }
+  | { type: "device_on"; device: number }
+  | { type: "volume"; channel: number }
+  | { type: "pan"; channel: number }
+  | { type: "send"; from: number; to: number };
+
+/** Mirrors `dawg_core::session::AutoClipState`. Frames throughout. */
+export interface AutoClipState {
+  id: number;
+  start: number;
+  length: number;
+  /** Where in the curve the clip starts. */
+  offset: number;
+  target: Target;
+  points: AutoPoint[];
+  /** What it drives: "C2 Pad · Reverb · Mix". */
+  name: string;
+}
+
+/** Mirrors `dawg_core::session::AutoLaneState`. */
+export interface AutoLaneState {
+  id: number;
+  name: string;
+  /** Off, its clips do nothing. */
+  on: boolean;
+  /** The track it sits under; null is the bottom of the timeline. */
+  under: number | null;
+  clips: AutoClipState[];
+}
+
+/** Mirrors `dawg_core::automation::Override`. */
+export interface Override {
+  target: Target;
+  /** Real units, dB for a level; 0 or 1 for a switch, the place in
+   * `choices` for a choice. */
+  value: number;
+}
+
+/** Mirrors `dawg_core::fx::Scale`: how travel maps to the value. */
+export type Scale = "linear" | "log" | "stepped" | "volume";
+
+/** Mirrors `dawg_core::automation::ControlInfo`. */
+export interface ControlInfo {
+  /** The key in the device's params. */
+  key: string;
+  name: string;
+  /** `percent` runs 0 to 1. */
+  unit:
+    | "db"
+    | "db_span"
+    | "ms"
+    | "seconds"
+    | "hz"
+    | "percent"
+    | "ratio"
+    | "number"
+    | "resonance"
+    | "flag"
+    | "choice"
+    | "pan";
+  /** Real units; for a choice, places in `choices`. */
+  min: number;
+  max: number;
+  scale: Scale;
+  automatable: boolean;
+  /** Choices only: each value as the params have it. */
+  choices?: { value: string | number; name: string }[];
+}
+
+/** Mirrors `dawg_core::automation::ControlTable`: every control there is. */
+export interface ControlTable {
+  /** An EQ's bands are a list, so it has no controls here. */
+  devices: { kind: DeviceKind; controls: ControlInfo[] }[];
+  volume: ControlInfo;
+  pan: ControlInfo;
+  send: ControlInfo;
+  /** Any device's power. */
+  power: ControlInfo;
+}
+
 /** Mirrors `dawg_core::file::Codec`. */
 export type Codec = "wav" | "mp3";
 
@@ -231,6 +334,11 @@ export interface SessionState {
   masterChain: DeviceState[];
   /** Tempo of the bars-and-beats grid. */
   bpm: number;
+  /** Rows of automation, from the top of the timeline down. */
+  automationLanes: AutoLaneState[];
+  /** Automated controls held by hand until "Back to automation". Not part of
+   * the project: never saved, undone or exported. */
+  overrides: Override[];
   sources: SourceState[];
   /** What a mixdown covers: first clip heard to the end of the last. */
   start: number;
@@ -353,6 +461,26 @@ export type Command =
   | { type: "move_track"; track: number; index: number }
   | { type: "set_track_color"; track: number; color: number | null }
   | { type: "set_track_category"; track: number; category: string | null }
+  | { type: "add_automation_lane"; under?: number; name?: string }
+  | { type: "move_automation_lane"; lane: number; under?: number }
+  | { type: "set_automation_lane"; lane: number; name?: string; on?: boolean }
+  | { type: "delete_automation_lane"; lane: number }
+  /** Without `lane` it finds or makes one; without `points` it is flat. */
+  | {
+      type: "add_automation";
+      target: Target;
+      start: number;
+      length: number;
+      lane?: number;
+      points?: NewAutoPoint[];
+    }
+  | { type: "set_automation"; clip: number; points: NewAutoPoint[] }
+  | { type: "set_automation_target"; clip: number; target: Target }
+  | { type: "move_automation"; clip: number; start: number; lane?: number }
+  | { type: "trim_automation"; clip: number; start: number; length: number }
+  | { type: "split_automation"; clip: number; at: number }
+  | { type: "duplicate_automation"; clip: number }
+  | { type: "delete_automation"; clip: number }
   | { type: "batch"; commands: Command[]; label?: string };
 
 /** Errors from the Rust side carry a kind to branch on. */
@@ -452,6 +580,14 @@ export const api = {
   sessionState: () => invoke<SessionState | null>("session_state"),
   apply: (command: Command, transient: boolean) =>
     invoke<SessionState>("apply", { command, transient }),
+  /** Holds an automated control at `value` (see `Override`) until it is
+   * cleared; does nothing on one with no automation. Returns all held. */
+  setOverride: (target: Target, value: number) =>
+    invoke<Override[]>("set_override", { target, value }),
+  /** "Back to automation", for one control or (null) all of them. */
+  clearOverride: (target: Target | null) => invoke<Override[]>("clear_override", { target }),
+  /** Every control's range, unit and scale. Never changes. */
+  controlTable: () => invoke<ControlTable>("control_table"),
   endGesture: () => invoke<SessionState>("end_gesture"),
   /** A folder's subfolders and audio files, by name. */
   listDir: (path: string) => invoke<{ dirs: string[]; files: string[] }>("list_dir", { path }),

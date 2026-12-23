@@ -23,7 +23,7 @@ use std::sync::{Arc, OnceLock};
 
 use serde::{Deserialize, Serialize};
 
-use crate::automation::{self, AutoClip, Target};
+use crate::automation::{self, AutoClip, Override, Target};
 use crate::command::{fit_fades, gain_to_db, Command, CommandError};
 use crate::device::{Device, DeviceEntry, MAX_DEVICES};
 use crate::file::{AudioFile, Codec, FileError};
@@ -220,6 +220,9 @@ pub struct SessionState {
     pub bpm: f64,
     /// Rows of automation, from the top of the timeline down.
     pub automation_lanes: Vec<AutoLaneState>,
+    /// Automated controls held by hand; the app fills these in, since they
+    /// aren't the session's to keep.
+    pub overrides: Vec<Override>,
     pub sources: Vec<SourceState>,
     /// Timeline frames from the first clip heard to the end of the last (or
     /// of the last automation clip): what a mixdown covers. Both 0 when
@@ -950,6 +953,7 @@ impl Session {
                         .collect(),
                 })
                 .collect(),
+            overrides: Vec::new(),
             automation_lanes: p
                 .lanes_in_order()
                 .into_iter()

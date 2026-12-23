@@ -6,12 +6,13 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use dawg_cli::tools::{self, Ctx, Selection, Take, Tools};
+use dawg_core::automation::{self, ControlTable, Override, Overrides};
 use dawg_core::file::Codec;
 use dawg_core::save::{self, Replaced};
 use dawg_core::session::{
     self, ExportOptions, Imported, Placement, SavePreview, Session, SessionState,
 };
-use dawg_core::{Command, Project};
+use dawg_core::{Command, Project, Target};
 use serde::Serialize;
 use tauri::{AppHandle, Manager, State};
 
@@ -30,6 +31,9 @@ struct Tab {
     slot: Option<Session>,
     /// An agent's take under way on this tab.
     take: Option<Take>,
+    /// Automated controls the user holds by hand, until they give them back
+    /// or the tab closes.
+    overrides: Overrides,
 }
 
 struct Inner {
@@ -227,12 +231,35 @@ impl Inner {
     /// Hands the current snapshot to the player after an edit.
     fn publish(&mut self) {
         if let Some(p) = self.front().map(|s| s.project().clone()) {
-            self.audio.set_project(p);
+            self.audio.set_project(p.clone());
+            if let Some(tab) = self.front_tab_mut() {
+                // An edit can take away the automation being overridden.
+                tab.overrides.prune(&p);
+                let held = tab.overrides.travels(&p);
+                self.audio.set_overrides(held);
+            }
         }
     }
 
+    /// Changes what the front tab holds by hand, and lets the player know.
+    fn hold(
+        &mut self,
+        change: impl FnOnce(&mut Overrides, &Project) -> std::result::Result<(), Error>,
+    ) -> std::result::Result<Vec<Override>, Error> {
+        let p = self.session()?.project().clone();
+        let tab = self.front_tab_mut().expect("a session is in front");
+        change(&mut tab.overrides, &p)?;
+        let list = tab.overrides.list().to_vec();
+        let held = tab.overrides.travels(&p);
+        self.audio.set_overrides(held);
+        Ok(list)
+    }
+
     fn state(&self) -> Option<SessionState> {
-        self.front().map(Session::state)
+        let tab = self.front_tab()?;
+        let mut state = tab.slot.as_ref()?.state();
+        state.overrides = tab.overrides.list().to_vec();
+        Some(state)
     }
 
     /// The tab that already has `path` open, as its file or its project.
@@ -266,6 +293,7 @@ impl Inner {
             let tab = self.front_tab_mut().expect("front tab");
             tab.slot = Some(session);
             tab.take = None;
+            tab.overrides = Overrides::default();
         } else {
             let id = self.next_tab;
             self.next_tab += 1;
@@ -280,6 +308,7 @@ impl Inner {
                     id,
                     slot: Some(session),
                     take: None,
+                    overrides: Overrides::default(),
                 },
             );
             self.active = Some(id);
@@ -539,6 +568,32 @@ pub fn apply(state: State<AppState>, command: Command, transient: bool) -> Resul
         .map_err(|e| Error::new("command", e.to_string()))?;
     s.publish();
     Ok(s.state().expect("session is open"))
+}
+
+/// Holds an automated control at `value` (real units; see [`Override`])
+/// until it's given back to its curve. Heard, never saved, undone or
+/// exported. Returns every control held.
+#[tauri::command]
+pub fn set_override(state: State<AppState>, target: Target, value: f32) -> Result<Vec<Override>> {
+    state.lock().hold(|held, p| {
+        held.set(p, target, value)
+            .map_err(|e| Error::new("command", e.to_string()))
+    })
+}
+
+/// "Back to automation": gives a control, or every one, back to its curve.
+#[tauri::command]
+pub fn clear_override(state: State<AppState>, target: Option<Target>) -> Result<Vec<Override>> {
+    state.lock().hold(|held, _| {
+        held.release(target);
+        Ok(())
+    })
+}
+
+/// Every control's range, unit, scale and whether it can be automated.
+#[tauri::command]
+pub fn control_table() -> ControlTable {
+    automation::control_table()
 }
 
 /// The installed `dawg-cli` next to this app, for the MCP setup hint.
@@ -865,6 +920,48 @@ mod tests {
         s.close_tab(ids[2]);
         assert!(s.active.is_none() && s.tabs.is_empty());
         assert!(s.front_info(false).state.is_none());
+    }
+
+    #[test]
+    fn overrides_belong_to_the_tab() {
+        let mut s = inner();
+        s.open_tab(edited());
+        let first = s.active.unwrap();
+        let track = s.front().unwrap().project().tracks[0].id;
+        let target = Target::Volume { channel: track };
+        let add = Command::AddAutomation {
+            target,
+            start: 0,
+            length: 1000,
+            lane: None,
+            points: None,
+        };
+        s.session().unwrap().apply(&add, false).unwrap();
+        s.publish();
+        let undo = s.session().unwrap().undo_len();
+        s.hold(|held, p| {
+            held.set(p, target, -6.0).unwrap();
+            Ok(())
+        })
+        .unwrap();
+        let held = |s: &Inner| s.state().unwrap().overrides;
+        assert_eq!(
+            held(&s),
+            [Override {
+                target,
+                value: -6.0
+            }]
+        );
+        // Not an edit.
+        assert_eq!(s.session().unwrap().undo_len(), undo);
+        s.open_tab(edited());
+        assert!(held(&s).is_empty());
+        s.activate(first);
+        assert_eq!(held(&s).len(), 1);
+        // It goes with the automation.
+        s.session().unwrap().undo();
+        s.publish();
+        assert!(held(&s).is_empty());
     }
 
     #[test]

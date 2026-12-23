@@ -158,6 +158,8 @@ export const STATE: SessionState = {
   masterDb: -1,
   masterChain: [compDevice(100)],
   bpm: BPM,
+  automationLanes: [],
+  overrides: [],
   sources: SOURCES,
   start: 0,
   end: 8 * BAR,

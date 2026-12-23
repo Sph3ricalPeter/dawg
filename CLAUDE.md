@@ -36,6 +36,14 @@ Plan and spec: the "dawg: design" Claude Doc. UI reference: the design mockup
   id 0, which has a chain too). The renderer runs channels in a
   topological order; sends and sidechains must stay a DAG
   (`Project::would_loop`).
+  Automation: `automation` (lanes of clips that drive a `Target`: a device
+  setting, a device's power, a volume, a pan or a send; the curve, what a
+  control's value is at a frame, the edits, and `control_table`, the ranges
+  and scales that the UI and the agent docs read) and `follow` (the audio
+  thread's side: how `Renderer` takes values from the curves, and overrides).
+  Points hold travel, 0 to 1; `FieldInfo::value` maps it to real units.
+  `tests/automation_vectors.json` holds curve samples for a UI copy of
+  `curve_at` to be tested against.
 - `crates/dawg-cli`: `dawg-cli` for scripts (info, analyze, render a
   waveform PNG, trim/gain/normalize as dry runs until `--yes` or `--out`,
   export) and `dawg-cli mcp`, the MCP server (`mcp.rs`, JSON-RPC on stdio):
@@ -45,7 +53,9 @@ Plan and spec: the "dawg: design" Claude Doc. UI reference: the design mockup
   pipe named after the app id, `src-tauri/src/agent.rs`), so edits land
   live and the UI shows them (AI chip, `AI` history badge). `tools.rs` is
   shared by both sides, including takes (`begin_take`/`end_take`: applies
-  fold into one "AI: ..." step via `Session::merge_last`). Backups go to
+  fold into one "AI: ..." step via `Session::merge_last`), and
+  `automation.rs` is automation as an agent writes it: seconds and real
+  units. Backups go to
   the app's own backups folder. The installer ships `dawg-cli.exe` next to
   `dawg.exe`: `beforeBundleCommand` builds it and `windows/hooks.nsh`
   installs it.
@@ -136,7 +146,8 @@ A device kind is plug and play: two files and three lines.
 
 - Engine: a file in `crates/dawg-core/src/fx` with its params (a serde
   struct in real units, `camelCase`, `default`), its `FIELDS` table (name,
-  JSON key, unit, range) and an `impl Fx` (`new` allocates everything,
+  JSON key, unit, range; `.log()` for a knob that turns by ratios,
+  `.fixed()` for one that can't be automated) and an `impl Fx` (`new` allocates everything,
   `process` runs on the audio thread, `tail` says how long it rings on).
   Then one line in `device.rs`'s `devices!` list and a `pub mod` in
   `fx/mod.rs`. The kind, project file format, commands, clamping, history
@@ -186,6 +197,16 @@ npm run build:dev   # local installable "dawg dev" build
   play clears them (`Renderer::seek`). A new live
   value goes through the same ramps, and values holding still must render
   exactly as before.
+- **Automation keeps to a fixed grid**: while anything is automated,
+  `Renderer` ends its chunks at timeline multiples of 256 frames, and each
+  chunk heads for the curves' values at the next line. So where the audio
+  callback cuts its blocks never changes the sound; an effect must ramp each
+  automatable setting over `io.ramp`, wherever the block ends. A project
+  without automation renders exactly as before.
+- **Overrides are session-only**: turning an automated control by hand holds
+  it (`automation::Overrides`, per tab in `commands.rs`; `PlayerMsg::Override`
+  and `Release`) until "Back to automation". Never saved, an undo step, or
+  in an export.
 - **One render path**: playback and mixdown export both go through
   `Renderer::process`, so what you hear is what you export. The one
   exception is saving an edited WAV (`wav::WavFile::render_clip`): it keeps
