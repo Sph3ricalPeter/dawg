@@ -25,6 +25,8 @@ const SIZE_SPAN: f64 = 1.25;
 pub const MAX_PREDELAY_MS: f32 = 250.0;
 /// Depth of the length wobble, ms.
 const WOBBLE_MS: f64 = 0.18;
+/// How long a change of size or pre-delay takes to fade in, seconds.
+const MOVE_SECONDS: f64 = 0.04;
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -103,13 +105,22 @@ pub struct ReverbFx {
     rate: f64,
     mix: Ramp,
     pre: [Line; 2],
-    /// Pre-delay in frames, gliding to its setting.
+    /// Pre-delay in frames: where it's read now, and where a move in
+    /// progress is fading from.
     pre_len: f32,
+    pre_from: f32,
     diff: [[Line; 4]; 2],
     diff_len: [[usize; 4]; 2],
     lines: [Line; LINES],
-    /// Each line's length in frames, gliding to its setting.
+    /// Each line's length in frames, and the lengths a move is fading
+    /// from. A move never slides a length, which would bend the pitch of
+    /// what's ringing: each line is read at the old length and the new,
+    /// crossfading. A setting that keeps moving is followed one fade after
+    /// another.
     len: [f32; LINES],
+    len_from: [f32; LINES],
+    /// How far the fade to `len` and `pre_len` is, 0 to 1; 1 when still.
+    moved: f32,
     /// Each line's low pass memory.
     lp: [f32; LINES],
     /// The wobble: a slow sine and cosine.
@@ -190,10 +201,13 @@ impl Fx for ReverbFx {
             mix: Ramp::at(0.0),
             pre: [(); 2].map(|_| Line::new(frames(MAX_PREDELAY_MS as f64) + 4)),
             pre_len: 1.0,
+            pre_from: 1.0,
             diff: diff_len.map(|side| side.map(|n| Line::new(n + 2))),
             diff_len,
             lines: LINE_MS.map(|ms| Line::new(frames(ms * (SIZE_MIN + SIZE_SPAN)) + wobble)),
             len: [1.0; LINES],
+            len_from: [1.0; LINES],
+            moved: 1.0,
             lp: [0.0; LINES],
             osc: [0.0, 1.0],
             hp: [0.0; 2],
@@ -229,29 +243,47 @@ impl Fx for ReverbFx {
             self.fresh = false;
             self.pre_len = pre_to;
             self.len = len_to;
+            self.moved = 1.0;
         }
-        // Lengths glide (about 60 ms) instead of jumping: a size change
-        // bends the pitch of the tail for a moment, and never clicks.
-        let glide = (1.0 - (-1.0 / (0.06 * rate)).exp()) as f32;
+        let step = (1.0 / (MOVE_SECONDS * rate).max(1.0)) as f32;
         let damp = one_pole(p.damp_hz as f64, rate);
         let cut = one_pole(p.low_cut_hz as f64, rate);
         // Each pass through a line loses this much, for a 60 dB fall in
         // the decay time.
-        let mut fb = [0.0f32; LINES];
-        for (g, l) in fb.iter_mut().zip(self.len) {
-            *g = 10f64.powf(-3.0 * l as f64 / (p.decay_s as f64 * rate)) as f32;
-        }
+        let loss = |len: [f32; LINES]| {
+            len.map(|l| 10f64.powf(-3.0 * l as f64 / (p.decay_s as f64 * rate)) as f32)
+        };
+        let mut fb = loss(self.len);
+        let mut fb_from = loss(self.len_from);
         let w = (2.0 * std::f64::consts::PI * 0.9 / rate) as f32;
         let depth = (WOBBLE_MS * 0.001 * rate) as f32;
         let norm = 1.0 / (LINES as f32).sqrt();
         for f in io.buf.as_chunks_mut::<CH>().0 {
             let dry = [f[0], f[1]];
             // Pre-delay, then the diffusers smear each side.
-            self.pre_len += (pre_to - self.pre_len) * glide;
+            if self.moved >= 1.0 && (pre_to != self.pre_len || len_to != self.len) {
+                // A new setting: fade to it from where things are.
+                self.pre_from = self.pre_len;
+                self.len_from = self.len;
+                self.pre_len = pre_to;
+                self.len = len_to;
+                self.moved = 0.0;
+                fb_from = fb;
+                fb = loss(self.len);
+            }
+            let moving = self.moved < 1.0;
+            let t = self.moved;
+            if moving {
+                self.moved = (self.moved + step).min(1.0);
+            }
             let mut x = [0.0f32; 2];
             for c in 0..2 {
                 self.pre[c].write(dry[c]);
                 let mut v = self.pre[c].read(self.pre_len);
+                if moving {
+                    let was = self.pre[c].read(self.pre_from);
+                    v = was + (v - was) * t;
+                }
                 for k in 0..4 {
                     let line = &mut self.diff[c][k];
                     let d = line.read_whole(self.diff_len[c][k]);
@@ -268,14 +300,18 @@ impl Fx for ReverbFx {
             // What comes out of the lines, with the highs damped.
             let mut out = [0.0f32; LINES];
             for k in 0..LINES {
-                self.len[k] += (len_to[k] - self.len[k]) * glide;
                 let wob = match k % 4 {
                     0 => self.osc[0],
                     1 => self.osc[1],
                     2 => -self.osc[0],
                     _ => -self.osc[1],
                 };
-                let v = self.lines[k].read(self.len[k] + depth * (1.0 + wob));
+                let wob = depth * (1.0 + wob);
+                let mut v = self.lines[k].read(self.len[k] + wob);
+                if moving {
+                    let was = self.lines[k].read(self.len_from[k] + wob);
+                    v = was + (v - was) * t;
+                }
                 let lp = self.lp[k] + (v - self.lp[k]) * damp;
                 // Flushed before it becomes a denormal, which would slow
                 // the tail's last moments to a crawl.
@@ -299,7 +335,12 @@ impl Fx for ReverbFx {
                 h *= 2;
             }
             for k in 0..LINES {
-                self.lines[k].write(x[k % 2] + m[k] * norm * fb[k]);
+                let g = if moving {
+                    fb_from[k] + (fb[k] - fb_from[k]) * t
+                } else {
+                    fb[k]
+                };
+                self.lines[k].write(x[k % 2] + m[k] * norm * g);
             }
             // Left and right hear different sums of the lines.
             let wl = out[0] - out[1] + out[2] - out[3] + out[4] - out[5] + out[6] - out[7];
@@ -322,6 +363,54 @@ impl Fx for ReverbFx {
 
 #[cfg(test)]
 mod tests {
+    /// Times `x` crosses zero going up.
+    fn crossings(x: impl Iterator<Item = f32>) -> usize {
+        let mut last = 0.0f32;
+        x.filter(|&v| {
+            let up = last <= 0.0 && v > 0.0;
+            last = v;
+            up
+        })
+        .count()
+    }
+
+    #[test]
+    fn a_size_or_pre_delay_change_does_not_bend_the_pitch() {
+        let mut p = ReverbParams {
+            mix: 1.0,
+            damp_hz: 1500.0,
+            ..ReverbParams::default()
+        };
+        let mut fx = ReverbFx::new(RATE);
+        fx.reset(&p);
+        // A steady 500 Hz triangle (integers only).
+        let mut buf: Vec<f32> = (0..RATE as usize)
+            .flat_map(|i| {
+                let ph = (i % 96) as i32;
+                let v = (if ph < 48 { ph - 24 } else { 72 - ph }) as f32 / 120.0;
+                [v, v]
+            })
+            .collect();
+        let half = buf.len() / 2;
+        run(&mut fx, &p, &mut buf[..half], 960);
+        // Moved all the way, in steps as a knob being turned: the tone
+        // comes out at its own pitch throughout, 500 cycles a second.
+        let steps = 20;
+        let each = half / steps;
+        for (i, block) in buf[half..].chunks_mut(each).enumerate() {
+            let t = (i + 1).min(steps) as f32 / steps as f32;
+            p.size = 0.5 + 0.5 * t;
+            p.predelay_ms = 10.0 + 150.0 * t;
+            run(&mut fx, &p, block, 960);
+        }
+        for side in 0..2 {
+            for win in buf[half..].chunks(4800 * 2) {
+                let n = crossings(win.iter().skip(side).step_by(2).copied());
+                assert!((47..=55).contains(&n), "{n} cycles in 100 ms");
+            }
+        }
+    }
+
     use super::*;
 
     const RATE: u32 = 48_000;

@@ -171,8 +171,9 @@ npm run build:dev   # local installable "dawg dev" build
   sound. `Renderer` ramps volume, pan, mute/solo, clip gain and master over
   `RAMP_SECONDS`, crossfades a changed EQ over `EQ_FADE_SECONDS`, fades devices in and out
   as they're added, removed or bypassed, ramps sends and compressor
-  settings (an effect smooths its own: a `Ramp` per gain, a glide for delay
-  times), and
+  settings (an effect smooths its own: a `Ramp` per gain, a glide for the
+  delay's time, crossfaded read points for the reverb's size and
+  pre-delay, which must not bend pitch), and
   crossfades a track whose clips sound different (moved, trimmed,
   stretched, faded, enveloped, added, deleted, or the track added or
   deleted) from the old clips to the new over `EDIT_FADE_SECONDS`, before
