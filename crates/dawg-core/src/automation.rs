@@ -1341,15 +1341,21 @@ pub(crate) fn duplicate(p: &mut Project, clip: u64) -> Result<(), CommandError> 
 pub(crate) fn delete(p: &mut Project, clip: u64) -> Result<(), CommandError> {
     let (l, i) = clip_index(p, clip)?;
     p.automation_lanes[l].clips.remove(i);
+    // A lane goes with its last clip, so none is left behind empty.
+    if p.automation_lanes[l].clips.is_empty() {
+        p.automation_lanes.remove(l);
+    }
     Ok(())
 }
 
-/// Drops the clips whose control has gone.
+/// Drops the clips whose control has gone, and the lanes that empties.
 pub(crate) fn prune(p: &mut Project) {
     let mut lanes = std::mem::take(&mut p.automation_lanes);
-    for l in &mut lanes {
+    lanes.retain_mut(|l| {
+        let had = !l.clips.is_empty();
         l.clips.retain(|c| p.control_info(c.target).is_some());
-    }
+        !(had && l.clips.is_empty())
+    });
     p.automation_lanes = lanes;
 }
 
@@ -1638,6 +1644,28 @@ mod tests {
         .is_err());
         assert!(add(MIX, 0, 4).apply(&p).is_err());
         assert!(add(MIX, u64::MAX - 10, 100).apply(&p).is_err());
+    }
+
+    #[test]
+    fn a_lane_goes_with_its_last_clip() {
+        let p = run(
+            &project(),
+            &[
+                add(MIX, 0, 1000),
+                add(Target::Pan { channel: 1 }, 2000, 1000),
+                add(Target::Volume { channel: 1 }, 0, 1000),
+            ],
+        );
+        assert_eq!(p.automation_lanes.len(), 2);
+        let first: Vec<u64> = p.automation_lanes[0].clips.iter().map(|c| c.id).collect();
+        let second = p.automation_lanes[1].clips[0].id;
+        // One of two clips: the lane stays.
+        let q = run(&p, &[Command::DeleteAutomation { clip: first[0] }]);
+        assert_eq!(q.automation_lanes.len(), 2);
+        // Its only clip: the lane goes too.
+        let q = run(&p, &[Command::DeleteAutomation { clip: second }]);
+        assert_eq!(q.automation_lanes.len(), 1);
+        assert_eq!(q.automation_lanes[0].clips.len(), 2);
     }
 
     #[test]

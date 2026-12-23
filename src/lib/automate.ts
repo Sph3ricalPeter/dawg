@@ -1,16 +1,29 @@
 /** What a control's automation menu does. */
 
-import type { Target } from "./api";
+import type { SessionState, Target } from "./api";
 import { travelOf } from "./automation";
-import { clipsFor, controlInfo } from "./controls";
+import { clipsFor, controlInfo, targetChannel } from "./controls";
 import { valueShown } from "./live-controls";
 import { beatFrames, BEATS_PER_BAR } from "./grid";
 import { smoothScroll } from "./smooth-view";
-import { allAutos, songEnd, useSession } from "@/stores/session-store";
+import { allAutos, allClips, useSession } from "@/stores/session-store";
 
 const store = useSession.getState;
-/** Shortest clip Automate makes without a range, bars. */
-const MIN_BARS = 4;
+/** How long a clip Automate makes when there is no audio to match, bars. */
+const EMPTY_BARS = 4;
+
+/** Where "Automate" puts a clip for `target` with no ruler range: over the
+ * audio on the control's own track, from its first clip to its last. A
+ * channel with no clips of its own (a bus, the master, an empty track) gets
+ * the span of all the audio, and an empty project 4 bars. */
+function audioSpan(s: SessionState, target: Target): [number, number] {
+  const channel = targetChannel(s, target);
+  const all = allClips(s);
+  const own = all.filter(({ track }) => track.id === channel);
+  const clips = (own.length ? own : all).map(({ clip }) => clip);
+  if (!clips.length) return [0, Math.round(EMPTY_BARS * BEATS_PER_BAR * beatFrames(s.rate, s.bpm))];
+  return [Math.min(...clips.map((c) => c.start)), Math.max(...clips.map((c) => c.start + c.len))];
+}
 
 /** Selects an automation clip and scrolls the timeline to it, unfolding its
  * track's lanes if they're folded away. */
@@ -40,14 +53,13 @@ async function add(cmd: { target: Target; start: number; length: number; lane?: 
   if (made) reveal(made.clip.id);
 }
 
-/** "Automate": a clip for `target` over the ruler's range, else the whole
- * project and at least 4 bars, flat where the control is now. */
+/** "Automate": a clip for `target` over the ruler's range, else over its
+ * track's audio (see `audioSpan`), flat where the control is now. */
 export async function automate(target: Target) {
   const { session: s, range } = store();
   const info = s && controlInfo(s, target);
   if (!s || !info) return;
-  const start = range ? Math.round(range.a) : 0;
-  const end = range ? Math.round(range.b) : Math.max(songEnd(s), Math.round(MIN_BARS * BEATS_PER_BAR * beatFrames(s.rate, s.bpm)));
+  const [start, end] = range ? [Math.round(range.a), Math.round(range.b)] : audioSpan(s, target);
   // One nothing automates yet starts at its own value, which the engine
   // knows exactly.
   const v = travelOf(info, valueShown(target));
