@@ -99,10 +99,13 @@ export function startReorder(e: React.PointerEvent, o: ReorderOptions): void {
       else sc.scrollLeft += d;
     }
     const at = Math.max(min, Math.min(max, p - p0 + scrollPos() - scroll0));
-    const mid = pos[from][0] + at + pos[from][1] / 2;
+    // Its leading edge past another's middle takes that one's place. (Middle
+    // to middle, a taller item could never reach the first or last place.)
+    const lead = pos[from][0] + at;
+    const trail = lead + pos[from][1];
     to = from;
-    for (let i = from + 1; i < n; i++) if (mid > pos[i][0] + pos[i][1] / 2) to = i;
-    for (let i = from - 1; i >= 0; i--) if (mid < pos[i][0] + pos[i][1] / 2) to = i;
+    for (let i = from + 1; i < n; i++) if (trail > pos[i][0] + pos[i][1] / 2) to = i;
+    for (let i = from - 1; i >= 0; i--) if (lead < pos[i][0] + pos[i][1] / 2) to = i;
     const t = (d: number) => (d ? `translate${y ? "Y" : "X"}(${d}px)` : "");
     me.style.transform = t(at);
     items.forEach((x, i) => {
