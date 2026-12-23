@@ -1495,6 +1495,44 @@ mod tests {
         }
     }
 
+    /// Every control and what its travel maps to, for the UI's copy of
+    /// [`FieldInfo::value`]. `DAWG_BLESS=1` writes it anew after the table
+    /// changed.
+    #[test]
+    fn the_control_table_matches_the_shared_one() {
+        let kinds = DeviceKind::ALL.iter().flat_map(|k| k.fields());
+        let samples: Vec<Vec<(f64, f32)>> = kinds
+            .chain([VOLUME, PAN, SEND, POWER])
+            .map(|f| {
+                [0.0, 0.1, 0.25, 0.5, 0.55, 0.75, 0.9, 1.0]
+                    .map(|t| (t, f.value(t)))
+                    .to_vec()
+            })
+            .collect();
+        let now = serde_json::json!({
+            "about": "Every control (automation::control_table) and its value at points of its travel, in the table's order: the devices' controls, then volume, pan, send and power. For the UI's tests.",
+            "table": control_table(),
+            "samples": samples,
+        });
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/control_table.json");
+        if std::env::var_os("DAWG_BLESS").is_some() {
+            let text = serde_json::to_string(&now).unwrap();
+            std::fs::write(path, text + "\n").unwrap();
+        }
+        let saved: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        assert_eq!(saved["table"], now["table"]);
+        for (a, b) in saved["samples"].as_array().unwrap().iter().zip(&samples) {
+            for (a, &(t, v)) in a.as_array().unwrap().iter().zip(b) {
+                let was = a[1].as_f64().unwrap() as f32;
+                assert!(
+                    (was - v).abs() <= v.abs() * 1e-5 + 1e-6,
+                    "{t}: {v}, not {was}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn bends_are_mirrored_and_sharp_at_the_end() {
         for i in 0..=20 {

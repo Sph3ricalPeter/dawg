@@ -492,6 +492,16 @@ impl Command {
         s.into()
     }
 
+    /// Whether it moves an automation clip, which other clips can divert to
+    /// another lane.
+    pub(crate) fn moves_automation(&self) -> bool {
+        match self {
+            Command::MoveAutomation { .. } => true,
+            Command::Batch { commands, .. } => commands.iter().any(Command::moves_automation),
+            _ => false,
+        }
+    }
+
     /// The label, with the control an automation edit is about: "Automate
     /// Reverb Mix", "Automation: Reverb Mix". `project` is the one before
     /// the edit.

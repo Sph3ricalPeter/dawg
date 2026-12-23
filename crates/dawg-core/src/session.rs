@@ -116,6 +116,8 @@ pub struct Session {
     redo: Vec<Step>,
     /// A drag is under way; its first transient command took the undo step.
     in_gesture: bool,
+    /// The automation lanes as the drag under way found them.
+    gesture_lanes: Vec<crate::automation::AutoLane>,
     /// What the edit under way changes (see [`history::merge_key`]).
     gesture_key: Option<String>,
     /// The last step's merge key and when its edit ended: a nudge of the
@@ -552,6 +554,7 @@ impl Session {
             undo: Vec::new(),
             redo: Vec::new(),
             in_gesture: false,
+            gesture_lanes: Vec::new(),
             gesture_key: None,
             last_nudge: None,
         }
@@ -577,6 +580,7 @@ impl Session {
             undo: Vec::new(),
             redo: Vec::new(),
             in_gesture: false,
+            gesture_lanes: Vec::new(),
             gesture_key: None,
             last_nudge: None,
         }
@@ -1003,7 +1007,17 @@ impl Session {
     /// records the undo step and the rest replace the live state until
     /// [`Session::end_gesture`].
     pub fn apply(&mut self, cmd: &Command, transient: bool) -> Result<(), CommandError> {
-        let next = cmd.apply(&self.project)?;
+        let next = if self.in_gesture && cmd.moves_automation() {
+            // An automation clip in the way of a moved one sends it to
+            // another lane, made if need be. Each step of a drag starts from
+            // the lanes the drag found, so passing over a clip leaves no
+            // empty lane behind.
+            let mut from = (*self.project).clone();
+            from.automation_lanes = self.gesture_lanes.clone();
+            cmd.apply(&from)?
+        } else {
+            cmd.apply(&self.project)?
+        };
         self.commit(next, transient, cmd.label_in(&self.project));
         Ok(())
     }
@@ -1023,6 +1037,7 @@ impl Session {
                 _ => self.push_undo(label),
             }
             self.gesture_key = key;
+            self.gesture_lanes = self.project.automation_lanes.clone();
         }
         self.project = Arc::new(next);
         self.in_gesture = true;
@@ -1037,6 +1052,7 @@ impl Session {
             return;
         }
         self.in_gesture = false;
+        self.gesture_lanes = Vec::new();
         let key = self.gesture_key.take();
         if self
             .undo
@@ -2442,6 +2458,49 @@ mod tests {
                     .collect(),
             ),
         }
+    }
+
+    #[test]
+    fn dragging_an_automation_clip_past_another_leaves_no_lane_behind() {
+        let mut s = session(4000);
+        let volume = Target::Volume { channel: TRACK };
+        s.apply(&automate(volume, &[(0, 0.5), (1000, 0.5)]), false)
+            .unwrap();
+        let lane = s.project().automation_lanes[0].id;
+        s.apply(
+            &Command::AddAutomation {
+                target: volume,
+                start: 2000,
+                length: 1000,
+                lane: Some(lane),
+                points: None,
+            },
+            false,
+        )
+        .unwrap();
+        let clip = s.project().automation_lanes[0].clips[0].id;
+        let to = |start| Command::Batch {
+            commands: vec![Command::MoveAutomation {
+                clip,
+                start,
+                lane: Some(lane),
+            }],
+            label: None,
+        };
+        s.apply(&to(1500), true).unwrap();
+        assert_eq!(s.project().automation_lanes.len(), 2);
+        s.apply(&to(2500), true).unwrap();
+        assert_eq!(s.project().automation_lanes.len(), 2);
+        s.apply(&to(3000), true).unwrap();
+        s.apply(&to(3000), false).unwrap();
+        let lanes = &s.project().automation_lanes;
+        assert_eq!(lanes.len(), 1);
+        assert_eq!(lanes[0].clips.iter().map(|c| c.start).max(), Some(3000));
+        assert_eq!(s.undo_len(), 3);
+        // Let go on top of the other one, it keeps the lane it got.
+        s.apply(&to(2500), true).unwrap();
+        s.apply(&to(2500), false).unwrap();
+        assert_eq!(s.project().automation_lanes.len(), 2);
     }
 
     #[test]
