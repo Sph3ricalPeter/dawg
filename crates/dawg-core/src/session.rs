@@ -2442,6 +2442,47 @@ mod tests {
     }
 
     #[test]
+    fn a_named_track_can_change_its_category() {
+        // Only the category changes here (the name is already "Drums"), and
+        // that is still an edit: it used to be dropped as a no-op.
+        let mut s = Session::new_project();
+        s.apply(
+            &Command::AddTrack {
+                name: "Drums".into(),
+                lane: true,
+            },
+            false,
+        )
+        .unwrap();
+        let t = s.project().tracks.last().unwrap().id;
+        let set = |s: &mut Session, c: Option<&str>| {
+            s.apply(
+                &Command::SetTrackCategory {
+                    track: t,
+                    category: c.map(str::to_string),
+                },
+                false,
+            )
+            .unwrap();
+            s.project()
+                .tracks
+                .iter()
+                .find(|x| x.id == t)
+                .unwrap()
+                .category
+                .clone()
+        };
+        assert_eq!(set(&mut s, Some("drums")).as_deref(), Some("drums"));
+        assert_eq!(set(&mut s, Some("bass")).as_deref(), Some("bass"));
+        assert_eq!(set(&mut s, None), None);
+        assert!(s.undo());
+        assert_eq!(
+            s.project().tracks.last().unwrap().category.as_deref(),
+            Some("bass")
+        );
+    }
+
+    #[test]
     fn a_moved_project_folder_still_finds_its_files() {
         let dir = temp_dir("project-move");
         let a = dir.join("Old").join("Samples").join("a.wav");

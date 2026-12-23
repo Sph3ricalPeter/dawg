@@ -2143,8 +2143,14 @@ body.rsizing * {
   outline: 2px solid var(--text);
   outline-offset: 1px;
 }
-/* the category icon in a track's name */
+/* the category icon in a track's name: undo what `.th .tn span` gives the
+   name (its padding would leave the 12px icon no room) */
 .th .tn span .li {
+  flex: none;
+  padding: 0;
+  background: none;
+  border-radius: 0;
+  overflow: visible;
   margin-right: 4px;
   vertical-align: -1px;
 }

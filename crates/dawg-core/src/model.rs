@@ -481,6 +481,7 @@ impl Track {
             && self.sends == b.sends
             && self.lane == b.lane
             && self.color == b.color
+            && self.category == b.category
             && self.clips.len() == b.clips.len()
             && self.clips.iter().zip(&b.clips).all(|(x, y)| x.same_edit(y))
     }
