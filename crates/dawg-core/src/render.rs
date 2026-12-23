@@ -659,6 +659,9 @@ pub struct Renderer {
     tap: Option<rtrb::Producer<f32>>,
     /// The device tapped; [`NO_TAP`] for none.
     tap_device: u64,
+    /// No clips play, only what the devices still ring with: see
+    /// [`Renderer::ring_out`].
+    ring_out: bool,
 }
 
 /// Room for snapshots awaiting release: more than one block can finish.
@@ -707,6 +710,7 @@ impl Renderer {
             },
             tap: None,
             tap_device: NO_TAP,
+            ring_out: false,
         };
         r.arrange();
         r
@@ -747,7 +751,20 @@ impl Renderer {
         self.pos
     }
 
-    /// Jumps to `pos`. Device tails from before the jump are dropped.
+    /// Moves to `pos` with the devices running on, so reverb and delay
+    /// tails carry over the jump: for a loop going round.
+    pub fn jump(&mut self, pos: u64) {
+        self.pos = pos;
+    }
+
+    /// While on, no clips play and the devices ring on with what they
+    /// hold: what is heard after playback stops.
+    pub fn ring_out(&mut self, on: bool) {
+        self.ring_out = on;
+    }
+
+    /// Jumps to `pos`. Device tails from before the jump are dropped: for
+    /// starting to play.
     pub fn seek(&mut self, pos: u64) {
         self.pos = pos;
         let snapshots = [Some(&self.project), self.from.as_ref(), self.next.as_ref()];
@@ -950,6 +967,11 @@ impl Renderer {
                 (None, Some(w)) => (w, &[][..], Some(&w.clips[..]), false),
                 (None, None) => continue,
             };
+            let (clips, old_clips) = if self.ring_out {
+                (&[][..], old_clips.map(|_| &[][..]))
+            } else {
+                (clips, old_clips)
+            };
             let chains = Chains {
                 now: &track.chain,
                 old: was.filter(|_| shown).map(|w| &w.chain[..]),
@@ -973,7 +995,7 @@ impl Renderer {
         // Past the metered channels: straight into the master, no devices
         // and no smoothing.
         for track in project.tracks.iter().skip(METER_TRACKS) {
-            if !track.sends.is_empty() && project.audible(track) {
+            if !self.ring_out && !track.sends.is_empty() && project.audible(track) {
                 let (gl, gr) = track.side_gains();
                 for clip in &track.clips {
                     mix_clip(clip, from, to, out, gl, gr, None);

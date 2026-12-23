@@ -175,7 +175,11 @@ npm run build:dev   # local installable "dawg dev" build
   deleted) from the old clips to the new over `EDIT_FADE_SECONDS`, before
   its EQ; edits arriving mid-crossfade queue up, newest wins. Track mix
   state follows the track id, so deleting or moving a track doesn't reset
-  the others. A jump fades out and in (`SEEK_FADE_SECONDS`). A new live
+  the others. A jump fades out and in (`SEEK_FADE_SECONDS`). Reverb and
+  delay tails outlive the transport: a loop goes round with the devices
+  running (`Renderer::jump`), a stop leaves them ringing with no clips
+  (`Renderer::ring_out`, for `Project::tail_frames`), and only starting to
+  play clears them (`Renderer::seek`). A new live
   value goes through the same ramps, and values holding still must render
   exactly as before.
 - **One render path**: playback and mixdown export both go through

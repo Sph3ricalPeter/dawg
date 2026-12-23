@@ -263,9 +263,9 @@ function bounds(st: { session: SessionState | null; range: Range | null; loop: b
   if (st.range && st.loop && st.range.b - st.range.a >= minLoop) return { to: Math.round(st.range.b), loopFrom: Math.round(st.range.a) };
   const end = songEnd(s);
   if (end <= 0) return null;
-  // Played once, it runs on until the reverb and delay tails have died
-  // away; a loop goes round at the last clip's end.
-  return { to: st.loop ? end : end + s.tail, loopFrom: st.loop ? 0 : null };
+  // Reverb and delay tails ring on past the end, and over a loop, on their
+  // own: the player keeps the devices running once the playhead stops.
+  return { to: end, loopFrom: st.loop ? 0 : null };
 }
 
 /** The playhead as drawn while playing: it runs on between the engine's
@@ -943,7 +943,7 @@ export const useSession = create<SessionStore>((set, get) => ({
     const before = get().session;
     set({ session: s, draft: null, selected: get().selected.filter((id) => ids.has(id)) });
     // The loop follows the last clip's end.
-    if (s && before && (songEnd(s) !== songEnd(before) || s.tail !== before.tail)) void get().retarget();
+    if (s && before && songEnd(s) !== songEnd(before)) void get().retarget();
   },
 
   reloaded: (s) => {

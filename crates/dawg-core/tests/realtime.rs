@@ -147,6 +147,15 @@ fn player_fill_does_not_allocate_or_free() {
             handle.collect();
             handle.send(PlayerMsg::Stop);
             assert_no_alloc(scene.name, || player.fill(&mut buf));
+            // Stopped, the device tails ring on, through an edit too.
+            let edited = std::sync::Arc::new((*scene.project).clone());
+            handle.send(PlayerMsg::Project(edited));
+            assert_no_alloc(scene.name, || {
+                for _ in 0..5 {
+                    player.fill(&mut buf);
+                }
+            });
+            handle.collect();
         }
     }
 }

@@ -277,6 +277,9 @@ pub struct Player {
     fade_step: f32,
     /// A jump waiting for the fade-out: `from`, `to`, loop start.
     pending: Option<(u64, u64, Option<u64>)>,
+    /// Source frames of device tails still to play after stopping: reverb
+    /// and delay ring on, with no clips, until playback starts again.
+    ring: u64,
 }
 
 /// A player for a device running at `device_rate` with `channels`
@@ -310,6 +313,7 @@ pub fn player(project: Arc<Project>, device_rate: u32, channels: usize) -> (Play
         gain: 1.0,
         fade_step: (1.0 / (SEEK_FADE_SECONDS * device_rate as f64).max(1.0)) as f32,
         pending: None,
+        ring: 0,
     };
     let handle = PlayerHandle {
         tx,
@@ -335,20 +339,20 @@ impl Player {
     pub fn fill(&mut self, out: &mut [f32]) {
         self.handle_messages();
         let ch = self.channels;
-        if !self.playing {
+        if !self.playing && self.ring == 0 {
             out.fill(0.0);
             return;
         }
         for frame in out.chunks_exact_mut(ch) {
             if self.playing && self.heard >= self.stop_at {
-                self.playing = false;
+                self.halt();
                 // Ran out before the fade did: nothing to fade, just go.
                 if let Some((from, to, looping)) = self.pending.take() {
                     self.start(from, to, looping);
                     self.gain = 0.0;
                 }
             }
-            let [mut l, mut r] = if self.playing {
+            let [mut l, mut r] = if self.playing || self.ring > 0 {
                 self.interpolated()
             } else {
                 [0.0; 2]
@@ -378,7 +382,7 @@ impl Player {
             match msg {
                 PlayerMsg::Project(p) => {
                     self.step = p.sample_rate as f64 / self.device_rate;
-                    if self.playing {
+                    if self.playing || self.ring > 0 {
                         // Crossfades to it where it sounds different; the
                         // old one comes back once that's done.
                         if let Some(old) = self.renderer.swap_project(p) {
@@ -418,7 +422,13 @@ impl Player {
                     }
                 }
                 PlayerMsg::Stop => {
-                    self.playing = false;
+                    if self.playing {
+                        self.halt();
+                        // What was rendered ahead is clips that won't be
+                        // heard now.
+                        self.block_pos = 0;
+                        self.block_len = 0;
+                    }
                     self.pending = None;
                     self.gain = 1.0;
                 }
@@ -461,6 +471,13 @@ impl Player {
         }
     }
 
+    /// Stops the transport. The devices ring on with no clips for as long
+    /// as their tails last; the next start clears them.
+    fn halt(&mut self) {
+        self.playing = false;
+        self.ring = self.renderer.project().tail_frames();
+    }
+
     fn start(&mut self, from: u64, to: u64, looping: Option<u64>) {
         // From silence: the first block is at the project's values, not
         // ramping from whatever played last.
@@ -471,6 +488,7 @@ impl Player {
         self.stop_at = to;
         self.loop_from = looping;
         self.playing = true;
+        self.ring = 0;
         self.heard = from;
         self.frac = 0.0;
         let a = self.next_src();
@@ -484,21 +502,34 @@ impl Player {
         self.renderer.position() - (self.block_len - self.block_pos) as u64
     }
 
-    /// The next rendered frame; silence past the stop point, or the loop's
-    /// start again when looping.
+    /// The next rendered frame. At the stop point a loop goes round with
+    /// the devices running on; with no loop, and once stopped, it's only
+    /// what the devices still ring with.
     fn next_src(&mut self) -> [f32; 2] {
-        if self.src_pos() >= self.stop_at {
-            let Some(back) = self.loop_from else {
-                return [0.0; 2];
-            };
-            self.renderer.seek(back);
-            self.block_pos = 0;
-            self.block_len = 0;
+        let mut ringing = !self.playing;
+        if !ringing && self.src_pos() >= self.stop_at {
+            match self.loop_from {
+                Some(back) => {
+                    self.renderer.jump(back);
+                    self.block_pos = 0;
+                    self.block_len = 0;
+                }
+                None => ringing = true,
+            }
         }
         if self.block_pos == self.block_len {
             self.renderer
                 .tap_device(self.shared.tap_device.load(Ordering::Relaxed));
-            self.renderer.process(&mut self.block);
+            self.renderer.ring_out(ringing);
+            // Never past the stop point: what's after it must not reach
+            // the devices, which keep what they're fed over a loop.
+            let frames = if ringing {
+                BLOCK
+            } else {
+                (self.stop_at - self.renderer.position()).clamp(1, BLOCK as u64) as usize
+            };
+            self.renderer
+                .process(&mut self.block[..frames * OUT_CHANNELS]);
             while let Some(p) = self.renderer.released() {
                 self.free(p);
             }
@@ -515,14 +546,17 @@ impl Player {
                 sgr.fetch_max(gr.max(0.0).to_bits(), Ordering::Relaxed);
             });
             let (mut ml, mut mr) = (0.0f32, 0.0f32);
-            for f in self.block.as_chunks::<OUT_CHANNELS>().0 {
+            for f in self.block[..frames * OUT_CHANNELS]
+                .as_chunks::<OUT_CHANNELS>()
+                .0
+            {
                 ml = ml.max(f[0].abs());
                 mr = mr.max(f[1].abs());
             }
             self.shared.master[0].fetch_max(ml.to_bits(), Ordering::Relaxed);
             self.shared.master[1].fetch_max(mr.to_bits(), Ordering::Relaxed);
             self.block_pos = 0;
-            self.block_len = BLOCK;
+            self.block_len = frames;
         }
         let i = self.block_pos * OUT_CHANNELS;
         self.block_pos += 1;
@@ -545,6 +579,10 @@ impl Player {
             self.frac -= 1.0;
             let next = self.next_src();
             self.hist = [self.hist[1], self.hist[2], self.hist[3], next];
+            if !self.playing {
+                self.ring = self.ring.saturating_sub(1);
+                continue;
+            }
             self.heard += 1;
             if let Some(back) = self.loop_from {
                 if self.heard >= self.stop_at {
@@ -615,6 +653,83 @@ mod tests {
         handle.send(PlayerMsg::Stop);
         player.fill(&mut out[..8]);
         assert!(!handle.playing());
+    }
+
+    /// One short burst into a one second reverb.
+    fn ringing() -> Arc<Project> {
+        use crate::device::{Device, DeviceParams, ReverbParams};
+        let samples: Vec<f32> = (0..2400).map(|i| (i % 50) as f32 / 100.0 - 0.25).collect();
+        let reverb = DeviceParams::Reverb(ReverbParams {
+            decay_s: 1.0,
+            ..ReverbParams::default()
+        });
+        Arc::new(Project::with_tracks(
+            48_000,
+            vec![Track {
+                clips: vec![Clip::new(Arc::new(Source::new(1, samples)), 0)],
+                chain: vec![Device::new(9, reverb, 48_000)],
+                ..Track::default()
+            }],
+        ))
+    }
+
+    fn loud(b: &[f32]) -> f32 {
+        b.iter().fold(0.0f32, |m, x| m.max(x.abs()))
+    }
+
+    #[test]
+    fn tails_ring_on_after_stopping_until_the_next_play() {
+        let p = ringing();
+        let tail = p.tail_frames() as usize;
+        let (mut player, mut handle) = player(p.clone(), 48_000, 2);
+        let play = || PlayerMsg::Play {
+            from: 0,
+            to: 2400,
+            looping: None,
+        };
+        handle.send(play());
+        let mut out = vec![0.0; 2 * 4800];
+        player.fill(&mut out);
+        // Stopped at the end, where the playhead stays, and still ringing:
+        // exactly what a render running on past the clip gives.
+        assert!(!handle.playing());
+        assert_eq!(handle.position(), 2400);
+        assert!(loud(&out[2 * 4000..]) > 1e-3, "no tail after the end");
+        assert_eq!(out, crate::render(p.clone(), 0, 4800));
+        // Playing again starts clean: the old tail is gone.
+        handle.send(play());
+        player.fill(&mut out);
+        assert_eq!(out, crate::render(p.clone(), 0, 4800));
+        // A stop mid-clip rings on too, without the rest of the clip.
+        handle.send(play());
+        player.fill(&mut out[..2 * 1200]);
+        handle.send(PlayerMsg::Stop);
+        player.fill(&mut out);
+        assert!(!handle.playing());
+        assert!(loud(&out[2 * 2400..]) > 1e-3, "no tail after a stop");
+        // And it ends: silence once the tail has had its time.
+        let mut rest = vec![0.0; 2 * (tail + 4800)];
+        player.fill(&mut rest);
+        assert_eq!(loud(&rest[2 * tail..]), 0.0);
+    }
+
+    #[test]
+    fn tails_carry_over_the_loop_point() {
+        let p = ringing();
+        let (mut player, mut handle) = player(p.clone(), 48_000, 2);
+        // A loop of silence after one pass over the burst.
+        handle.send(PlayerMsg::Play {
+            from: 0,
+            to: 6000,
+            looping: Some(4000),
+        });
+        let mut out = vec![0.0; 2 * 12_000];
+        player.fill(&mut out);
+        assert!(handle.playing());
+        // The loop went round three times, and the tail ran straight
+        // through as if the timeline had carried on.
+        assert_eq!(out, crate::render(p, 0, 12_000));
+        assert!(loud(&out[2 * 10_000..]) > 1e-3);
     }
 
     #[test]
